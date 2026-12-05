@@ -1,6 +1,21 @@
 # AppProxy Launcher
 
+[![Latest Release](https://img.shields.io/github/v/release/oxide26y/app-proxy-launcher?label=Release)](https://github.com/oxide26y/app-proxy-launcher/releases/latest)
+
 **AppProxy Launcher** 是一款基于 **Tauri v2**（Rust + Vue 3 + TypeScript）开发的轻量级 Windows 应用程序代理启动器。无需管理员权限、无需安装虚拟网卡（TUN）或内核驱动，只需将任意 Windows 可执行程序（`.exe`）或桌面快捷方式（`.lnk`）拖入或添加到启动器，点击「启动」即可强制该应用及其派生的子进程网络流量自动走指定的本地 SOCKS5 代理（如 Clash Verge 混合端口 `127.0.0.1:7897`）。
+
+---
+
+## 下载安装
+
+前往 **[GitHub Releases 最新版本](https://github.com/oxide26y/app-proxy-launcher/releases/latest)**（或查看 [全部历史版本](https://github.com/oxide26y/app-proxy-launcher/releases)）下载 Windows x64 预编译包：
+
+- **`AppProxy-Launcher_<version>_x64-setup.exe`（推荐）**：NSIS 图形化安装程序，安装后自带桌面/开始菜单快捷方式与卸载入口。
+- **`AppProxy-Launcher_<version>_x64.msi`**：标准 Windows Installer 安装包，适合企业分发或静默安装。
+- **`AppProxy-Launcher_<version>_x64-portable.zip`**：免安装绿色便携版，解压后直接运行根目录中的 `app-proxy-launcher.exe`（请保持同级 `resources/` 目录完整）。
+- **`SHA256SUMS.txt`**：各发布包的 SHA-256 校验值。
+
+> **运行提示**：需 Windows 10 / 11（系统通常已内置 WebView2 Runtime）；若首次运行遇到 Windows SmartScreen 拦截提示，点击「更多信息」→「仍要运行」即可。
 
 ---
 
