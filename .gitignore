@@ -1,0 +1,35 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Rust build artifacts
+target/
+
+# Compiled hook binaries (rebuilt via scripts/build-hooks.ps1)
+src-tauri/resources/*.dll
+src-tauri/resources/*.exe
+
+# Local Cargo mirror config
+.cargo/config.toml
+
