@@ -1,0 +1,125 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Rust toolchain (x64 & x86)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc,i686-pc-windows-msvc
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            hook-dll -> target
+            src-tauri -> target
+
+      - name: Install frontend dependencies
+        shell: pwsh
+        run: bun install --frozen-lockfile
+
+      - name: Build Hook DLLs (x64 & x86) and inject_helper
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-hooks.ps1
+
+      - name: Run hook-dll tests
+        shell: pwsh
+        run: cargo test --manifest-path hook-dll/Cargo.toml
+
+      - name: Build Tauri release bundles
+        shell: pwsh
+        run: bun run tauri build
+
+      - name: Stage release assets and generate SHA256SUMS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $refType = "${{ github.ref_type }}"
+          $refName = "${{ github.ref_name }}"
+          if ($refType -eq "tag" -and $refName) {
+            $tag = $refName
+          } else {
+            $pkg = Get-Content "package.json" -Raw | ConvertFrom-Json
+            $tag = "v$($pkg.version)"
+          }
+
+          $outDir = "release-assets"
+          $portableDir = "portable-stage"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $outDir, $portableDir
+          New-Item -ItemType Directory -Force -Path $outDir, "$portableDir\resources" | Out-Null
+
+          $nsis = Get-ChildItem "src-tauri\target\release\bundle\nsis\*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $nsis) { throw "NSIS installer (*-setup.exe) not found." }
+          $nsisName = "AppProxy-Launcher_${tag}_x64-setup.exe"
+          Copy-Item -Force $nsis.FullName (Join-Path $outDir $nsisName)
+
+          $msi = Get-ChildItem "src-tauri\target\release\bundle\msi\*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $msi) { throw "MSI installer (*.msi) not found." }
+          $msiName = "AppProxy-Launcher_${tag}_x64.msi"
+          Copy-Item -Force $msi.FullName (Join-Path $outDir $msiName)
+
+          $mainExe = "src-tauri\target\release\app-proxy-launcher.exe"
+          if (-not (Test-Path $mainExe)) { throw "Main binary $mainExe not found." }
+          Copy-Item -Force $mainExe (Join-Path $portableDir "app-proxy-launcher.exe")
+          foreach ($res in @("hook_x64.dll", "hook_x86.dll", "inject_helper_x86.exe")) {
+            $resPath = Join-Path "src-tauri\resources" $res
+            if (-not (Test-Path $resPath)) { throw "Required resource $resPath not found." }
+            Copy-Item -Force $resPath (Join-Path "$portableDir\resources" $res)
+          }
+
+          $portableName = "AppProxy-Launcher_${tag}_x64-portable.zip"
+          Compress-Archive -Path "$portableDir\*" -DestinationPath (Join-Path $outDir $portableName) -Force
+
+          $sumLines = @($nsisName, $msiName, $portableName) | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 -Path (Join-Path $outDir $_)).Hash.ToLowerInvariant()
+            "$hash  $_"
+          }
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllLines((Join-Path (Resolve-Path $outDir) "SHA256SUMS.txt"), $sumLines, $utf8NoBom)
+
+          Get-ChildItem $outDir | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-proxy-launcher-windows
+          path: release-assets/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: AppProxy Launcher ${{ github.ref_name }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: release-assets/*
+          body: |
+            ## 安装包说明（Windows x64）
+
+            - **`*-setup.exe`（推荐）**：NSIS 图形化安装程序，安装后自带桌面/开始菜单快捷方式与卸载入口。
+            - **`*.msi`**：标准 Windows Installer 安装包，适合企业分发或静默安装。
+            - **`*-portable.zip`**：免安装绿色便携版，解压后直接运行根目录中的 `app-proxy-launcher.exe`（请保持同级 `resources/` 目录完整）。
+            - **`SHA256SUMS.txt`**：以上 3 个发布包的 SHA-256 校验值。
+
+            > **运行提示**：需 Windows 10 / 11（系统通常已内置 WebView2 Runtime）；若首次运行遇到 Windows SmartScreen 拦截提示，点击「更多信息」→「仍要运行」即可。
