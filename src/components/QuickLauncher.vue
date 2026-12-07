@@ -22,10 +22,14 @@ interface AppConfig {
   apps: AppEntry[];
 }
 
+type ProxyState = "stopped" | "proxied" | "unproxied" | "proxy_mismatch";
+
 interface ProcessStatus {
   running: boolean;
   processCount: number;
   rootPid: number | null;
+  proxyState: ProxyState;
+  activeProxyAddr: string | null;
 }
 
 interface InstalledAppItem {
@@ -38,6 +42,7 @@ interface InstalledAppItem {
 interface PlatformInfo {
   os: string;
   supportsAutoWatch: boolean;
+  autoWatchMode: string;
   supportsInstalledAppScan: boolean;
   defaultShortcut: string;
 }
@@ -51,6 +56,7 @@ type LauncherItem =
       subtitle: string;
       iconBase64: string | null;
       running: boolean;
+      proxyState: ProxyState;
       isElectron: boolean;
     }
   | {
@@ -61,6 +67,7 @@ type LauncherItem =
       subtitle: string;
       iconBase64: null;
       running: boolean;
+      proxyState: ProxyState;
       isElectron: boolean;
     };
 
@@ -76,6 +83,7 @@ const errorMsg = ref<string | null>(null);
 const platformInfo = ref<PlatformInfo>({
   os: "windows",
   supportsAutoWatch: true,
+  autoWatchMode: "inject",
   supportsInstalledAppScan: false,
   defaultShortcut: "Alt+Space",
 });
@@ -83,6 +91,7 @@ const platformInfo = ref<PlatformInfo>({
 const searchInput = ref<HTMLInputElement | null>(null);
 const itemRefs = ref<HTMLElement[]>([]);
 let unlistenOpened: UnlistenFn | null = null;
+let unlistenAppsUpdated: UnlistenFn | null = null;
 
 const savedExeSet = computed(() => {
   const set = new Set<string>();
@@ -105,16 +114,20 @@ const savedItems = computed<LauncherItem[]>(() => {
         a.name.toLowerCase().includes(q) ||
         a.exePath.toLowerCase().includes(q)
     )
-    .map((app) => ({
-      key: `saved:${app.id}`,
-      kind: "saved",
-      app,
-      title: app.name,
-      subtitle: app.exePath,
-      iconBase64: app.iconBase64,
-      running: Boolean(statuses.value[app.id]?.running),
-      isElectron: false,
-    }));
+    .map((app) => {
+      const st = statuses.value[app.id];
+      return {
+        key: `saved:${app.id}`,
+        kind: "saved",
+        app,
+        title: app.name,
+        subtitle: app.exePath,
+        iconBase64: app.iconBase64,
+        running: Boolean(st?.running),
+        proxyState: st?.proxyState ?? "stopped",
+        isElectron: false,
+      };
+    });
 });
 
 const installedItems = computed<LauncherItem[]>(() => {
@@ -143,6 +156,7 @@ const installedItems = computed<LauncherItem[]>(() => {
       subtitle: installed.appPath,
       iconBase64: null,
       running: false,
+      proxyState: "stopped",
       isElectron: installed.isElectron,
     }));
 });
@@ -270,11 +284,18 @@ onMounted(async () => {
     searchInput.value?.focus();
     searchInput.value?.select();
   });
+
+  unlistenAppsUpdated = await listen("apps-updated", async () => {
+    await refreshState();
+  });
 });
 
 onUnmounted(() => {
   if (unlistenOpened) {
     unlistenOpened();
+  }
+  if (unlistenAppsUpdated) {
+    unlistenAppsUpdated();
   }
 });
 </script>
@@ -337,13 +358,23 @@ onUnmounted(() => {
           <div class="ql-meta">
             <div class="ql-title-row">
               <span class="ql-title">{{ item.title }}</span>
-              <span v-if="item.running" class="ql-pill running">运行中</span>
+              <span v-if="item.running && item.proxyState === 'proxied'" class="ql-pill running">已代理</span>
+              <span v-else-if="item.running && item.proxyState === 'unproxied'" class="ql-pill warning">未代理</span>
+              <span v-else-if="item.running && item.proxyState === 'proxy_mismatch'" class="ql-pill warning">代理已变更</span>
               <span v-if="launchingKey === item.key" class="ql-pill launching">启动中…</span>
             </div>
             <div class="ql-sub">{{ item.subtitle }}</div>
           </div>
 
-          <span class="ql-action-hint">↵ 代理启动</span>
+          <span class="ql-action-hint">
+            {{
+              item.running && item.proxyState === "proxied"
+                ? "↵ 置前窗口"
+                : item.running
+                  ? "↵ 重启并接管"
+                  : "↵ 代理启动"
+            }}
+          </span>
         </div>
 
         <div v-if="installedItems.length > 0" class="ql-section-label">
@@ -565,6 +596,11 @@ onUnmounted(() => {
 .ql-pill.running {
   background: rgba(16, 185, 129, 0.16);
   color: #34d399;
+}
+
+.ql-pill.warning {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fbbf24;
 }
 
 .ql-pill.electron {

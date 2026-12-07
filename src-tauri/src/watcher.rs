@@ -603,11 +603,259 @@ mod win_impl {
 pub use win_impl::start_auto_watcher;
 
 #[cfg(not(windows))]
-pub fn start_auto_watcher(
-    _app_handle: tauri::AppHandle,
-    _config: std::sync::Arc<std::sync::Mutex<crate::config::AppConfig>>,
-    _monitor: std::sync::Arc<std::sync::Mutex<crate::monitor::ProcessMonitor>>,
-    _launching_apps: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    _logs: std::sync::Arc<crate::logger::LogStore>,
-) {
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod unix_impl {
+    use crate::config::AppConfig;
+    use crate::logger::LogStore;
+    use crate::monitor::{ProcessMonitor, ProxyState};
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use tauri::{AppHandle, Manager};
+
+    const POLL_INTERVAL: Duration = Duration::from_millis(1200);
+    const TAKEOVER_COOLDOWN: Duration = Duration::from_secs(10);
+
+    pub fn start_auto_watcher(
+        app_handle: AppHandle,
+        config: Arc<Mutex<AppConfig>>,
+        monitor: Arc<Mutex<ProcessMonitor>>,
+        launching_apps: Arc<Mutex<HashSet<String>>>,
+        logs: Arc<LogStore>,
+    ) {
+        thread::spawn(move || {
+            let mut initialized = false;
+            let mut prev_auto_watch = false;
+            let mut prev_states: HashMap<String, (bool, ProxyState)> = HashMap::new();
+            let mut preexisting_unproxied_pids: HashSet<u32> = HashSet::new();
+            let mut recently_attempted: HashMap<String, Instant> = HashMap::new();
+
+            loop {
+                thread::sleep(POLL_INTERVAL);
+
+                let (auto_watch, proxy_addr, apps) = {
+                    let Ok(cfg) = config.lock() else {
+                        continue;
+                    };
+                    (cfg.auto_watch, cfg.proxy_addr.clone(), cfg.apps.clone())
+                };
+
+                if apps.is_empty() {
+                    if !prev_states.is_empty() {
+                        prev_states.clear();
+                        crate::rebuild_tray_menu(&app_handle);
+                    }
+                    prev_auto_watch = auto_watch;
+                    initialized = true;
+                    continue;
+                }
+
+                let statuses = {
+                    let Ok(mut mon) = monitor.lock() else {
+                        continue;
+                    };
+                    mon.poll_statuses_for_apps(&apps, &proxy_addr)
+                };
+
+                let launching_snapshot: HashSet<String> = launching_apps
+                    .lock()
+                    .map(|s| s.clone())
+                    .unwrap_or_default();
+
+                let mut next_states: HashMap<String, (bool, ProxyState)> =
+                    HashMap::with_capacity(apps.len());
+                for app in &apps {
+                    let st = statuses.get(&app.id);
+                    let tuple = st
+                        .map(|s| (s.running, s.proxy_state))
+                        .unwrap_or((false, ProxyState::Stopped));
+                    next_states.insert(app.id.clone(), tuple);
+                }
+
+                if !initialized {
+                    for st in statuses.values() {
+                        if matches!(
+                            st.proxy_state,
+                            ProxyState::Unproxied | ProxyState::ProxyMismatch
+                        ) {
+                            if let Some(pid) = st.root_pid {
+                                preexisting_unproxied_pids.insert(pid);
+                            }
+                        }
+                    }
+                    prev_states = next_states;
+                    prev_auto_watch = auto_watch;
+                    initialized = true;
+                    continue;
+                }
+
+                // When auto_watch transitions from OFF -> ON, exempt already-running unproxied apps
+                // so toggling the switch doesn't abruptly terminate existing sessions.
+                if auto_watch && !prev_auto_watch {
+                    for st in statuses.values() {
+                        if matches!(
+                            st.proxy_state,
+                            ProxyState::Unproxied | ProxyState::ProxyMismatch
+                        ) {
+                            if let Some(pid) = st.root_pid {
+                                preexisting_unproxied_pids.insert(pid);
+                            }
+                        }
+                    }
+                }
+
+                // Prune PIDs that are no longer running unproxied so future relaunches can be watched.
+                let live_unproxied_pids: HashSet<u32> = statuses
+                    .values()
+                    .filter(|st| {
+                        matches!(
+                            st.proxy_state,
+                            ProxyState::Unproxied | ProxyState::ProxyMismatch
+                        )
+                    })
+                    .filter_map(|st| st.root_pid)
+                    .collect();
+                preexisting_unproxied_pids.retain(|pid| live_unproxied_pids.contains(pid));
+
+                let mut changed = prev_states.len() != next_states.len();
+                let mut takeover_candidates: Vec<(String, String, u32)> = Vec::new();
+
+                for app in &apps {
+                    let cur = next_states
+                        .get(&app.id)
+                        .copied()
+                        .unwrap_or((false, ProxyState::Stopped));
+                    let prev = prev_states
+                        .get(&app.id)
+                        .copied()
+                        .unwrap_or((false, ProxyState::Stopped));
+                    if cur != prev {
+                        changed = true;
+                    }
+
+                    let is_launching = launching_snapshot.contains(&app.id);
+                    let st = statuses.get(&app.id);
+                    let root_pid = st.and_then(|s| s.root_pid);
+
+                    let eligible_for_auto_takeover = auto_watch
+                        && app.auto_proxy
+                        && !is_launching
+                        && cur.1 == ProxyState::Unproxied
+                        && root_pid.is_some_and(|pid| !preexisting_unproxied_pids.contains(&pid))
+                        && recently_attempted
+                            .get(&app.id)
+                            .is_none_or(|t| t.elapsed() >= TAKEOVER_COOLDOWN);
+
+                    if eligible_for_auto_takeover {
+                        if let Some(pid) = root_pid {
+                            takeover_candidates.push((app.id.clone(), app.name.clone(), pid));
+                            continue;
+                        }
+                    }
+
+                    if cur != prev && !is_launching {
+                        match cur {
+                            (true, ProxyState::Unproxied) => {
+                                logs.push(
+                                    "warn",
+                                    "watcher",
+                                    format!(
+                                        "检测到外部启动的 {} 未走代理，可在主界面或菜单栏点击「重启并接管代理」",
+                                        app.name
+                                    ),
+                                );
+                            }
+                            (true, ProxyState::Proxied) if !prev.0 => {
+                                logs.push(
+                                    "info",
+                                    "watcher",
+                                    format!("已关联运行中的代理进程 {} -> {}", app.name, proxy_addr),
+                                );
+                            }
+                            (false, ProxyState::Stopped) if prev.0 => {
+                                logs.push(
+                                    "info",
+                                    "monitor",
+                                    format!("{} 已退出运行", app.name),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                prev_states = next_states;
+                prev_auto_watch = auto_watch;
+
+                if changed {
+                    crate::rebuild_tray_menu(&app_handle);
+                    crate::emit_apps_updated(&app_handle);
+                }
+
+                for (app_id, app_name, pid) in takeover_candidates {
+                    recently_attempted.insert(app_id.clone(), Instant::now());
+                    thread::sleep(Duration::from_millis(400));
+
+                    let (still_enabled, fresh_apps, fresh_proxy) = {
+                        let Ok(cfg) = config.lock() else {
+                            continue;
+                        };
+                        let app_enabled = cfg
+                            .apps
+                            .iter()
+                            .find(|a| a.id == app_id)
+                            .is_some_and(|a| a.auto_proxy);
+                        (cfg.auto_watch && app_enabled, cfg.apps.clone(), cfg.proxy_addr.clone())
+                    };
+                    if !still_enabled {
+                        continue;
+                    }
+                    if launching_apps
+                        .lock()
+                        .map(|s| s.contains(&app_id))
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+
+                    let still_unproxied = {
+                        let Ok(mut mon) = monitor.lock() else {
+                            continue;
+                        };
+                        let fresh = mon.poll_statuses_for_apps(&fresh_apps, &fresh_proxy);
+                        fresh
+                            .get(&app_id)
+                            .is_some_and(|s| s.running && s.proxy_state == ProxyState::Unproxied)
+                    };
+                    if !still_unproxied {
+                        continue;
+                    }
+
+                    if let Some(state) = app_handle.try_state::<crate::AppState>() {
+                        logs.push(
+                            "info",
+                            "watcher",
+                            format!(
+                                "自动监听到外部无代理启动的 {} (PID {pid})，正在重启并接管代理...",
+                                app_name
+                            ),
+                        );
+                        if let Err(err) = crate::takeover_app_by_id(&app_handle, &state, &app_id) {
+                            preexisting_unproxied_pids.insert(pid);
+                            logs.push(
+                                "warn",
+                                "watcher",
+                                format!("自动接管 {} 失败: {err}", app_name),
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
 }
+
+#[cfg(not(windows))]
+#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
+pub use unix_impl::start_auto_watcher;

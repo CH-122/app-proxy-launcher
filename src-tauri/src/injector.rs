@@ -52,6 +52,8 @@ pub enum PeArch {
 pub struct LaunchResult {
     pub pid: u32,
     pub arch: String,
+    pub restarted: bool,
+    pub already_proxied: bool,
 }
 
 pub fn strip_verbatim_prefix(p: &Path) -> PathBuf {
@@ -262,6 +264,8 @@ pub fn launch_with_proxy(
             Ok(LaunchResult {
                 pid,
                 arch: "x64".to_string(),
+                restarted: false,
+                already_proxied: false,
             })
         }
         PeArch::X86 => {
@@ -278,6 +282,8 @@ pub fn launch_with_proxy(
             Ok(LaunchResult {
                 pid,
                 arch: "x86".to_string(),
+                restarted: false,
+                already_proxied: false,
             })
         }
     }
@@ -340,26 +346,71 @@ pub fn launch_with_proxy(
         .env("all_proxy", &socks_proxy)
         .env("NO_PROXY", no_proxy)
         .env("no_proxy", no_proxy)
+        .env("APPPROXY_LAUNCHER_MANAGED", "1")
+        .env("APPPROXY_PROXY_ADDR", proxy)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
 
     if !clean_cwd.is_empty() && Path::new(&clean_cwd).exists() {
         cmd.current_dir(&clean_cwd);
     }
 
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动应用失败 ({}): {e}", clean_exe.display()))?;
+    let pid = child.id();
+
+    // Reap exited child in the background so it never becomes a <defunct> zombie
+    // while still running detached in its own process group.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
 
     Ok(LaunchResult {
-        pid: child.id(),
+        pid,
         arch: if is_electron {
             "macos-electron".to_string()
         } else {
             "macos-env".to_string()
         },
+        restarted: false,
+        already_proxied: false,
     })
+}
+
+#[cfg(target_os = "macos")]
+pub fn activate_app_bundle(exe_path: &str) -> bool {
+    let clean_exe = strip_verbatim_prefix(Path::new(exe_path));
+    let Some(bundle) = crate::icon_and_lnk::find_enclosing_app_bundle(&clean_exe) else {
+        return false;
+    };
+    let Ok(mut child) = Command::new("/usr/bin/open")
+        .arg("-a")
+        .arg(&bundle)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    true
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+pub fn activate_app_bundle(_exe_path: &str) -> bool {
+    false
 }
 
 #[cfg(windows)]

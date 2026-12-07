@@ -33,19 +33,31 @@ interface InstalledAppItem {
 interface PlatformInfo {
   os: string;
   supportsAutoWatch: boolean;
+  autoWatchMode: string;
   supportsInstalledAppScan: boolean;
   defaultShortcut: string;
 }
+
+type ProxyState = "stopped" | "proxied" | "unproxied" | "proxy_mismatch";
 
 interface ProcessStatus {
   running: boolean;
   processCount: number;
   rootPid: number | null;
+  proxyState: ProxyState;
+  activeProxyAddr: string | null;
 }
 
 interface LaunchResult {
   pid: number;
   arch: string;
+  restarted: boolean;
+  alreadyProxied: boolean;
+}
+
+interface TakeoverBatchResult {
+  succeeded: number;
+  failed: string[];
 }
 
 interface LogEntry {
@@ -79,11 +91,13 @@ const savedQuickLaunchShortcut = ref("Alt+Space");
 const platformInfo = ref<PlatformInfo>({
   os: "windows",
   supportsAutoWatch: true,
+  autoWatchMode: "inject",
   supportsInstalledAppScan: false,
   defaultShortcut: "Alt+Space",
 });
 const statuses = ref<Record<string, ProcessStatus>>({});
 const launchingIds = ref<Record<string, boolean>>({});
+const isTakingOverAll = ref(false);
 const isDragging = ref(false);
 const isTestingProxy = ref(false);
 const proxyConnected = ref(false);
@@ -118,6 +132,7 @@ let unlistenDragDrop: (() => void) | null = null;
 let unlistenAppsUpdated: UnlistenFn | null = null;
 
 const isMac = computed(() => platformInfo.value.os === "macos");
+const isRestartAutoWatch = computed(() => platformInfo.value.autoWatchMode === "restart");
 
 const shortcutDirty = computed(
   () =>
@@ -150,11 +165,21 @@ const filteredInstalledApps = computed(() => {
     }));
 });
 
+const unproxiedApps = computed(() =>
+  apps.value.filter((app) => {
+    const st = statuses.value[app.id];
+    return (
+      st?.running &&
+      (st.proxyState === "unproxied" || st.proxyState === "proxy_mismatch")
+    );
+  })
+);
+
 const runningSummary = computed(() => {
   let runningApps = 0;
   let totalProcesses = 0;
   for (const st of Object.values(statuses.value)) {
-    if (st.running) {
+    if (st.running && st.proxyState === "proxied") {
       runningApps += 1;
       totalProcesses += st.processCount;
     }
@@ -172,16 +197,37 @@ const bottomStatus = computed(() => {
     };
   }
   const { runningApps, totalProcesses } = runningSummary.value;
+  const unproxiedCount = unproxiedApps.value.length;
   if (runningApps > 0) {
+    const extra =
+      unproxiedCount > 0 ? ` · 另有 ${unproxiedCount} 个应用待重启接管` : "";
     return {
       healthy: true,
-      text: `代理引擎运行中 · 正在接管 ${runningApps} 个应用 (共 ${totalProcesses} 个子进程)`,
+      text: `代理引擎运行中 · 正在代理 ${runningApps} 个应用 (共 ${totalProcesses} 个子进程)${extra}`,
+    };
+  }
+  if (unproxiedCount > 0) {
+    return {
+      healthy: true,
+      text: `发现 ${unproxiedCount} 个应用正在无代理或旧代理下运行，点击「重启并接管代理」即可切换`,
     };
   }
   if (!platformInfo.value.supportsAutoWatch) {
     return {
       healthy: true,
       text: `代理引擎就绪 · 按 ${savedQuickLaunchShortcut.value} 或点击顶部菜单栏图标快速代理启动`,
+    };
+  }
+  if (isRestartAutoWatch.value) {
+    if (autoWatch.value) {
+      return {
+        healthy: true,
+        text: "外部自动接管已开启 · 新启动的外部应用将自动重启接管，重开本工具也可自动恢复关联",
+      };
+    }
+    return {
+      healthy: true,
+      text: `代理引擎就绪 · 按 ${savedQuickLaunchShortcut.value} 快速启动，重启本工具可自动恢复已代理应用关联`,
     };
   }
   if (autoWatch.value) {
@@ -305,7 +351,16 @@ async function toggleAutoWatch() {
   try {
     const cfg = await invoke<AppConfig>("set_auto_watch", { enabled: next });
     autoWatch.value = cfg.autoWatch;
-    pushToast("info", cfg.autoWatch ? "已开启后台自动监听" : "已暂停后台自动监听");
+    if (isRestartAutoWatch.value) {
+      pushToast(
+        "info",
+        cfg.autoWatch
+          ? "已开启外部自动接管（新外部启动的未代理应用将自动重启接管）"
+          : "已暂停外部自动接管（仍会检测并提示一键接管）"
+      );
+    } else {
+      pushToast("info", cfg.autoWatch ? "已开启后台自动监听" : "已暂停后台自动监听");
+    }
     await fetchLogs(drawerOpen.value && drawerTab.value === "logs");
   } catch (err) {
     pushToast("error", `切换自动监听失败: ${String(err)}`);
@@ -320,7 +375,10 @@ async function toggleAppAutoProxy(app: AppEntry) {
       enabled: next,
     });
     apps.value = cfg.apps;
-    pushToast("info", `${app.name} 自动监听已${next ? "开启" : "关闭"}`);
+    pushToast(
+      "info",
+      `${app.name} ${isRestartAutoWatch.value ? "外部自动接管" : "自动监听"}已${next ? "开启" : "关闭"}`
+    );
     await fetchLogs(drawerOpen.value && drawerTab.value === "logs");
   } catch (err) {
     pushToast("error", `更新应用监听状态失败: ${String(err)}`);
@@ -497,7 +555,13 @@ async function launchApp(app: AppEntry) {
   launchingIds.value = { ...launchingIds.value, [app.id]: true };
   try {
     const res = await invoke<LaunchResult>("launch_app", { id: app.id });
-    pushToast("success", `已启动 ${app.name} (PID ${res.pid} · ${res.arch})`);
+    if (res.alreadyProxied) {
+      pushToast("info", `${app.name} 已在代理下运行 (PID ${res.pid})，已置前应用窗口`);
+    } else if (res.restarted) {
+      pushToast("success", `已重启并代理接管 ${app.name} (PID ${res.pid} · ${res.arch})`);
+    } else {
+      pushToast("success", `已启动 ${app.name} (PID ${res.pid} · ${res.arch})`);
+    }
     await pollStatuses();
     await fetchLogs(drawerOpen.value && drawerTab.value === "logs");
   } catch (err) {
@@ -507,6 +571,56 @@ async function launchApp(app: AppEntry) {
     const next = { ...launchingIds.value };
     delete next[app.id];
     launchingIds.value = next;
+  }
+}
+
+async function restartAppWithProxy(app: AppEntry) {
+  if (launchingIds.value[app.id]) return;
+  if (proxyDirty.value) {
+    await saveProxy();
+  }
+  launchingIds.value = { ...launchingIds.value, [app.id]: true };
+  try {
+    const res = await invoke<LaunchResult>("restart_app_with_proxy", { id: app.id });
+    pushToast("success", `已重启并代理接管 ${app.name} (PID ${res.pid} · ${res.arch})`);
+    await pollStatuses();
+    await fetchLogs(drawerOpen.value && drawerTab.value === "logs");
+  } catch (err) {
+    pushToast("error", `重启接管失败: ${String(err)}`);
+    await fetchLogs(drawerOpen.value && drawerTab.value === "logs");
+  } finally {
+    const next = { ...launchingIds.value };
+    delete next[app.id];
+    launchingIds.value = next;
+  }
+}
+
+async function takeoverAllUnproxied() {
+  if (isTakingOverAll.value) return;
+  if (proxyDirty.value) {
+    await saveProxy();
+  }
+  isTakingOverAll.value = true;
+  try {
+    const res = await invoke<TakeoverBatchResult>("takeover_all_unproxied");
+    if (res.succeeded > 0 && res.failed.length === 0) {
+      pushToast("success", `已重启并接管 ${res.succeeded} 个应用`);
+    } else if (res.succeeded > 0) {
+      pushToast(
+        "info",
+        `已接管 ${res.succeeded} 个应用，${res.failed.length} 个失败: ${res.failed.join("; ")}`
+      );
+    } else if (res.failed.length > 0) {
+      pushToast("error", `接管失败: ${res.failed.join("; ")}`);
+    } else {
+      pushToast("info", "当前没有需要重启接管的应用");
+    }
+    await pollStatuses();
+    await fetchLogs(drawerOpen.value && drawerTab.value === "logs");
+  } catch (err) {
+    pushToast("error", `批量接管失败: ${String(err)}`);
+  } finally {
+    isTakingOverAll.value = false;
   }
 }
 
@@ -699,11 +813,27 @@ onUnmounted(() => {
             v-if="platformInfo.supportsAutoWatch"
             class="btn btn-watch"
             :class="{ 'is-active': autoWatch }"
-            :title="autoWatch ? '后台自动监听外部启动的应用，点击可暂停' : '自动监听已暂停，点击开启'"
+            :title="
+              isRestartAutoWatch
+                ? autoWatch
+                  ? '检测到外部新启动未代理应用时将自动重启接管，点击暂停'
+                  : '开启后，外部新启动已添加应用时将自动重启并注入代理'
+                : autoWatch
+                  ? '后台自动监听外部启动的应用，点击可暂停'
+                  : '自动监听已暂停，点击开启'
+            "
             @click="toggleAutoWatch"
           >
             <span class="watch-dot"></span>
-            {{ autoWatch ? "自动监听: 开" : "自动监听: 关" }}
+            {{
+              isRestartAutoWatch
+                ? autoWatch
+                  ? "外部自动接管: 开"
+                  : "外部自动接管: 关"
+                : autoWatch
+                  ? "自动监听: 开"
+                  : "自动监听: 关"
+            }}
           </button>
 
           <button class="btn btn-primary" @click="openAddApps">
@@ -733,88 +863,185 @@ onUnmounted(() => {
         </p>
       </div>
 
-      <!-- Apps Grid -->
-      <div v-else class="apps-grid">
-        <article
-          v-for="app in apps"
-          :key="app.id"
-          class="app-card"
-          :class="{ running: statuses[app.id]?.running }"
-        >
-          <div class="app-card-top">
-            <div class="app-icon-box">
-              <img v-if="app.iconBase64" :src="app.iconBase64" :alt="app.name" class="app-icon" />
-              <svg
-                v-else
-                class="app-icon-fallback"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.8"
-              >
-                <rect x="3" y="4" width="18" height="16" rx="3" />
-                <path d="m8 9 3 3-3 3m5 0h3" stroke-linecap="round" stroke-linejoin="round" />
-              </svg>
+      <template v-else>
+        <!-- Unproxied / Proxy-Mismatch Takeover Alert Banner -->
+        <div v-if="unproxiedApps.length > 0" class="takeover-banner">
+          <div class="takeover-banner-left">
+            <span class="pulse-dot is-warn"></span>
+            <div>
+              <strong>
+                检测到 {{ unproxiedApps.length }} 个应用当前未走最新代理运行
+              </strong>
+              <p>
+                {{ unproxiedApps.map((a) => a.name).join("、") }}
+                · 可一键优雅重启并以最新代理 {{ savedProxyAddr }} 重新接管
+              </p>
             </div>
+          </div>
+          <button
+            class="btn btn-warning"
+            :disabled="isTakingOverAll"
+            @click="takeoverAllUnproxied"
+          >
+            {{
+              isTakingOverAll
+                ? "接管中..."
+                : `全部重启并接管 (${unproxiedApps.length})`
+            }}
+          </button>
+        </div>
 
-            <div class="app-meta">
-              <div class="app-name-row">
-                <h3 class="app-name" :title="app.name">{{ app.name }}</h3>
-                <span
-                  v-if="statuses[app.id]?.running"
-                  class="status-pill is-running"
-                  :title="`Root PID: ${statuses[app.id]?.rootPid ?? '-'}`"
+        <!-- Apps Grid -->
+        <div class="apps-grid">
+          <article
+            v-for="app in apps"
+            :key="app.id"
+            class="app-card"
+            :class="{
+              running:
+                statuses[app.id]?.running &&
+                statuses[app.id]?.proxyState === 'proxied',
+              'needs-takeover':
+                statuses[app.id]?.running &&
+                (statuses[app.id]?.proxyState === 'unproxied' ||
+                  statuses[app.id]?.proxyState === 'proxy_mismatch'),
+            }"
+          >
+            <div class="app-card-top">
+              <div class="app-icon-box">
+                <img v-if="app.iconBase64" :src="app.iconBase64" :alt="app.name" class="app-icon" />
+                <svg
+                  v-else
+                  class="app-icon-fallback"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
                 >
-                  <span class="pulse-dot"></span>
-                  运行中 · {{ statuses[app.id]?.processCount }} 进程
-                </span>
-                <span v-else class="status-pill is-idle">未运行</span>
+                  <rect x="3" y="4" width="18" height="16" rx="3" />
+                  <path d="m8 9 3 3-3 3m5 0h3" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
               </div>
 
-              <p class="app-path" :title="app.exePath">{{ app.exePath }}</p>
+              <div class="app-meta">
+                <div class="app-name-row">
+                  <h3 class="app-name" :title="app.name">{{ app.name }}</h3>
+                  <span
+                    v-if="
+                      statuses[app.id]?.running &&
+                      statuses[app.id]?.proxyState === 'proxied'
+                    "
+                    class="status-pill is-running"
+                    :title="`Root PID: ${statuses[app.id]?.rootPid ?? '-'} | Proxy: ${statuses[app.id]?.activeProxyAddr ?? savedProxyAddr}`"
+                  >
+                    <span class="pulse-dot"></span>
+                    已代理运行中 · {{ statuses[app.id]?.processCount }} 进程
+                  </span>
+                  <span
+                    v-else-if="
+                      statuses[app.id]?.running &&
+                      statuses[app.id]?.proxyState === 'unproxied'
+                    "
+                    class="status-pill is-warning"
+                    :title="`Root PID: ${statuses[app.id]?.rootPid ?? '-'}`"
+                  >
+                    <span class="pulse-dot is-warn"></span>
+                    外部运行中 · 未代理
+                  </span>
+                  <span
+                    v-else-if="
+                      statuses[app.id]?.running &&
+                      statuses[app.id]?.proxyState === 'proxy_mismatch'
+                    "
+                    class="status-pill is-warning"
+                    :title="`当前进程代理: ${statuses[app.id]?.activeProxyAddr ?? '未知'} -> 新配置: ${savedProxyAddr}`"
+                  >
+                    <span class="pulse-dot is-warn"></span>
+                    代理已变更 · 需重启
+                  </span>
+                  <span v-else class="status-pill is-idle">未运行</span>
+                </div>
 
-              <div v-if="app.args" class="app-args" :title="app.args">
-                参数: <code>{{ app.args }}</code>
+                <p class="app-path" :title="app.exePath">{{ app.exePath }}</p>
+
+                <div v-if="app.args" class="app-args" :title="app.args">
+                  参数: <code>{{ app.args }}</code>
+                </div>
               </div>
             </div>
-          </div>
 
-          <div class="app-actions">
-            <button
-              v-if="!statuses[app.id]?.running"
-              class="btn btn-launch"
-              :disabled="Boolean(launchingIds[app.id])"
-              @click="launchApp(app)"
-            >
-              {{ launchingIds[app.id] ? (isMac ? "启动中..." : "注入启动中...") : "启动" }}
-            </button>
+            <div class="app-actions">
+              <button
+                v-if="!statuses[app.id]?.running"
+                class="btn btn-launch"
+                :disabled="Boolean(launchingIds[app.id])"
+                @click="launchApp(app)"
+              >
+                {{ launchingIds[app.id] ? (isMac ? "启动中..." : "注入启动中...") : "启动" }}
+              </button>
 
-            <button
-              v-if="statuses[app.id]?.running"
-              class="btn btn-danger-soft"
-              @click="stopApp(app)"
-            >
-              结束进程树
-            </button>
+              <button
+                v-else-if="statuses[app.id]?.proxyState === 'unproxied'"
+                class="btn btn-warning"
+                :disabled="Boolean(launchingIds[app.id])"
+                @click="restartAppWithProxy(app)"
+              >
+                {{ launchingIds[app.id] ? "接管中..." : "重启并接管代理" }}
+              </button>
 
-            <button
-              v-if="platformInfo.supportsAutoWatch"
-              class="btn btn-auto-pill"
-              :class="{ 'is-on': app.autoProxy && autoWatch }"
-              :title="app.autoProxy ? '从外部启动该软件时自动注入代理（点击关闭）' : '仅手动从此处启动时走代理（点击开启自动监听）'"
-              @click="toggleAppAutoProxy(app)"
-            >
-              <span class="watch-dot"></span>
-              {{ app.autoProxy ? "自动接管" : "仅手动" }}
-            </button>
+              <button
+                v-else-if="statuses[app.id]?.proxyState === 'proxy_mismatch'"
+                class="btn btn-warning"
+                :disabled="Boolean(launchingIds[app.id])"
+                @click="restartAppWithProxy(app)"
+              >
+                {{ launchingIds[app.id] ? "重启中..." : "重启以应用新代理" }}
+              </button>
 
-            <div class="spacer"></div>
+              <button
+                v-else-if="isMac && statuses[app.id]?.proxyState === 'proxied'"
+                class="btn btn-secondary btn-sm"
+                :disabled="Boolean(launchingIds[app.id])"
+                @click="restartAppWithProxy(app)"
+              >
+                {{ launchingIds[app.id] ? "重启中..." : "重启代理" }}
+              </button>
 
-            <button class="btn btn-ghost" @click="openEditModal(app)">编辑</button>
-            <button class="btn btn-ghost danger-text" @click="removeApp(app)">移除</button>
-          </div>
-        </article>
-      </div>
+              <button
+                v-if="statuses[app.id]?.running"
+                class="btn btn-danger-soft"
+                @click="stopApp(app)"
+              >
+                结束进程树
+              </button>
+
+              <button
+                v-if="platformInfo.supportsAutoWatch"
+                class="btn btn-auto-pill"
+                :class="{ 'is-on': app.autoProxy && autoWatch }"
+                :title="
+                  isRestartAutoWatch
+                    ? app.autoProxy
+                      ? '开启全局外部自动接管时，该软件从外部启动将自动重启并注入代理（点击关闭）'
+                      : '仅手动重启接管或通过启动器启动时走代理（点击允许自动接管）'
+                    : app.autoProxy
+                      ? '从外部启动该软件时自动注入代理（点击关闭）'
+                      : '仅手动从此处启动时走代理（点击开启自动监听）'
+                "
+                @click="toggleAppAutoProxy(app)"
+              >
+                <span class="watch-dot"></span>
+                {{ app.autoProxy ? "自动接管" : "仅手动" }}
+              </button>
+
+              <div class="spacer"></div>
+
+              <button class="btn btn-ghost" @click="openEditModal(app)">编辑</button>
+              <button class="btn btn-ghost danger-text" @click="removeApp(app)">移除</button>
+            </div>
+          </article>
+        </div>
+      </template>
     </main>
 
     <!-- Bottom Status Bar (30px height, max 3 visual elements) -->
@@ -1307,6 +1534,38 @@ onUnmounted(() => {
   color: var(--text-secondary);
 }
 
+.takeover-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+  padding: 12px 16px;
+  border-radius: 12px;
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
+.takeover-banner-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.takeover-banner-left strong {
+  display: block;
+  font-size: 13px;
+  color: #fde68a;
+}
+
+.takeover-banner-left p {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
 .apps-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
@@ -1332,6 +1591,10 @@ onUnmounted(() => {
 
 .app-card.running {
   border-color: rgba(16, 185, 129, 0.36);
+}
+
+.app-card.needs-takeover {
+  border-color: rgba(245, 158, 11, 0.45);
 }
 
 .app-card-top {
@@ -1401,6 +1664,11 @@ onUnmounted(() => {
   background: rgba(16, 185, 129, 0.14);
 }
 
+.status-pill.is-warning {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.15);
+}
+
 .status-pill.is-idle {
   color: var(--text-muted);
   background: rgba(148, 163, 184, 0.1);
@@ -1413,6 +1681,13 @@ onUnmounted(() => {
   background: var(--emerald);
   box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7);
   animation: pulse 1.8s infinite;
+  flex-shrink: 0;
+}
+
+.pulse-dot.is-warn {
+  background: var(--warning);
+  box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.7);
+  animation: pulse-warn 1.8s infinite;
 }
 
 @keyframes pulse {
@@ -1424,6 +1699,18 @@ onUnmounted(() => {
   }
   100% {
     box-shadow: 0 0 0 0 rgba(16, 185, 129, 0);
+  }
+}
+
+@keyframes pulse-warn {
+  0% {
+    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.65);
+  }
+  70% {
+    box-shadow: 0 0 0 6px rgba(245, 158, 11, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0);
   }
 }
 
@@ -1906,6 +2193,16 @@ onUnmounted(() => {
 
 .btn-danger-soft:hover:not(:disabled) {
   background: rgba(239, 68, 68, 0.24);
+}
+
+.btn-warning {
+  background: rgba(245, 158, 11, 0.2);
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #fde68a;
+}
+
+.btn-warning:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.32);
 }
 
 .btn-ghost {

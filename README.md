@@ -169,10 +169,13 @@ cargo test
 
 由于 macOS 的 SIP 与 Hardened Runtime 限制，macOS 版本采用**免 TUN、零系统权限的轻量代理启动方案**，并提供 Spotlight 式快速启动体验：
 
-- **代理启动机制**：直接拉起 `.app/Contents/MacOS/<binary>` 并注入 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`（及小写变量）和 `NO_PROXY`；自动识别 Electron / Chromium / CEF 应用并附加 `--proxy-server=socks5://<proxy>` 与 `--host-resolver-rules` 参数。
+- **代理启动机制**：直接拉起 `.app/Contents/MacOS/<binary>` 并注入 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`（及小写变量）和 `NO_PROXY`；自动识别 Electron / Chromium / CEF 应用并附加 `--proxy-server=socks5://<proxy>` 与 `--host-resolver-rules` 参数；所有目标应用均在独立进程组启动，不随启动器退出而中断。
+- **退出重开自动恢复关联**：启动器会自动持久化代理会话（`sessions.json`，包含 PID 与进程启动时间校验）；若不小心退出 AppProxy Launcher 后重新打开，仍在运行中的已代理应用会自动重新关联并保留「已代理运行中」状态。
+- **未代理应用识别与一键重启接管**：若目标软件从 Finder / Dock 外部无代理启动，或是在启动器退出期间新打开导致未走代理，启动器会自动标记为「外部运行中 · 未代理」；在主界面横幅、卡片、Spotlight 快速启动框或顶部菜单栏点击即可一键优雅退出旧实例并带代理重启接管（也可按需开启顶部「外部自动接管」开关自动完成）。
+- **后台常驻与防误退保护**：关闭主窗口（红色关闭按钮 / `Cmd + W`）会隐藏窗口并同步隐藏 Dock 图标，仅保留顶部菜单栏在后台持续运行；按 `Cmd + Q` 触发退出时会弹窗二次确认并支持「保留在后台」，随时可从顶部菜单栏「显示主窗口」或重新打开 `AppProxy Launcher.app` 恢复界面。
 - **已安装应用选择器**：点击「+ 添加应用」自动扫描 `/Applications`、`~/Applications` 与 `/System/Applications` 中的 `.app`，支持搜索、多选添加与图标解析（`Info.plist` + `sips`），也支持通过「浏览本地文件…」选取任意二进制。
 - **Spotlight 式全局快速启动框**：默认通过全局快捷键 `Alt+Space`（macOS 为 `Option+Space`，可在「全局设置与管理 → 1. 代理与网络」自定义）随时呼出搜索浮窗，支持模糊搜索已添加应用及本机应用，方向键选择后回车即可自动添加并带代理启动。
-- **顶部菜单栏（Menu Bar）快捷列表**：点击顶部状态栏图标即可直接从下拉菜单一键代理启动常用应用，或显示主窗口。
+- **顶部菜单栏（Menu Bar）快捷列表**：点击顶部状态栏图标即可直接从下拉菜单一键代理启动常用应用、重启接管未代理应用或显示主窗口。
 
 ### macOS 本地构建
 
@@ -187,4 +190,4 @@ bun run tauri dev
 bun run tauri build
 ```
 
-> **提示**：对于 Electron / 浏览器等单实例应用，若已在后台无代理运行，请先 `Cmd + Q` 完全退出后再通过快速启动框、菜单栏或主界面启动。
+> **提示**：当目标软件（如 Chrome、VS Code、Antigravity 等单实例应用）已以无代理方式在后台运行时，通过主界面「重启并接管代理」、Spotlight 快速启动框或菜单栏点击该应用，启动器会自动先优雅退出旧实例再带代理重新打开。

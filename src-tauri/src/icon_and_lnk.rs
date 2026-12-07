@@ -1,4 +1,6 @@
+#[cfg(any(windows, target_os = "macos"))]
 use base64::engine::general_purpose::STANDARD;
+#[cfg(any(windows, target_os = "macos"))]
 use base64::Engine;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -378,6 +380,26 @@ pub fn is_electron_or_chromium_bundle(app_bundle: &Path) -> bool {
     {
         return true;
     }
+    if let Ok(entries) = std::fs::read_dir(&frameworks) {
+        const FRAMEWORK_KEYWORDS: [&str; 8] = [
+            "electron",
+            "chromium",
+            "chrome",
+            "edge",
+            "brave",
+            "vivaldi",
+            "opera",
+            "arc",
+        ];
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.ends_with(".framework")
+                && FRAMEWORK_KEYWORDS.iter().any(|kw| name.contains(kw))
+            {
+                return true;
+            }
+        }
+    }
     app_bundle
         .join("Contents")
         .join("Resources")
@@ -691,5 +713,42 @@ mod tests {
                 .expect("valid base64");
             assert!(raw.starts_with(&[0x89, b'P', b'N', b'G']));
         }
+    }
+}
+
+#[cfg(test)]
+mod bundle_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_bundle_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("appproxy_bundle_{name}_{}_{nanos}.app", std::process::id()))
+    }
+
+    #[test]
+    fn detects_electron_chromium_and_custom_frameworks() {
+        let electron_app = unique_bundle_dir("electron");
+        std::fs::create_dir_all(electron_app.join("Contents/Frameworks/Electron Framework.framework")).unwrap();
+        assert!(is_electron_or_chromium_bundle(&electron_app));
+        let _ = std::fs::remove_dir_all(&electron_app);
+
+        let chromium_app = unique_bundle_dir("chromium");
+        std::fs::create_dir_all(chromium_app.join("Contents/Frameworks/Chromium Embedded Framework.framework")).unwrap();
+        assert!(is_electron_or_chromium_bundle(&chromium_app));
+        let _ = std::fs::remove_dir_all(&chromium_app);
+
+        let custom_app = unique_bundle_dir("custom_chrome");
+        std::fs::create_dir_all(custom_app.join("Contents/Frameworks/MyApp Chromium Helper.framework")).unwrap();
+        assert!(is_electron_or_chromium_bundle(&custom_app));
+        let _ = std::fs::remove_dir_all(&custom_app);
+
+        let native_app = unique_bundle_dir("native");
+        std::fs::create_dir_all(native_app.join("Contents/Frameworks/Sparkle.framework")).unwrap();
+        assert!(!is_electron_or_chromium_bundle(&native_app));
+        let _ = std::fs::remove_dir_all(&native_app);
     }
 }
