@@ -3,24 +3,37 @@ mod icon_and_lnk;
 mod injector;
 mod logger;
 mod monitor;
+mod watcher;
 
 use config::{load_config, save_config_atomic, AppConfig, AppEntry};
 use icon_and_lnk::{extract_icon_base64, normalize_existing_path, resolve_dropped_path};
-use injector::{launch_with_proxy, test_socks5_proxy, LaunchResult};
+use injector::{launch_with_proxy, sync_runtime_config, test_socks5_proxy, LaunchResult};
 use logger::{start_udp_log_listener, LogSnapshot, LogStore};
 use monitor::{ProcessMonitor, ProcessStatus};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Manager, State};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, State, WindowEvent};
 use uuid::Uuid;
+use watcher::start_auto_watcher;
 
 struct AppState {
     config_path: PathBuf,
-    config: Mutex<AppConfig>,
-    monitor: Mutex<ProcessMonitor>,
+    config: Arc<Mutex<AppConfig>>,
+    monitor: Arc<Mutex<ProcessMonitor>>,
+    launching_apps: Arc<Mutex<HashSet<String>>>,
     logs: Arc<LogStore>,
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
 }
 
 fn unix_timestamp_secs() -> u64 {
@@ -52,9 +65,61 @@ fn save_proxy_addr(state: State<'_, AppState>, proxy_addr: String) -> Result<App
         .map_err(|_| "内部状态锁异常".to_string())?;
     cfg.proxy_addr = trimmed.clone();
     save_config_atomic(&state.config_path, &cfg)?;
+    let log_addr = state.logs.snapshot(false).log_addr;
+    sync_runtime_config(&trimmed, log_addr.as_deref());
     state
         .logs
         .push("info", "launcher", format!("代理地址已更新为 {trimmed}"));
+    Ok(cfg.clone())
+}
+
+#[tauri::command]
+fn set_auto_watch(state: State<'_, AppState>, enabled: bool) -> Result<AppConfig, String> {
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "内部状态锁异常".to_string())?;
+    cfg.auto_watch = enabled;
+    save_config_atomic(&state.config_path, &cfg)?;
+    state.logs.push(
+        "info",
+        "watcher",
+        if enabled {
+            "已开启后台自动监听：外部启动已添加应用时将自动注入代理"
+        } else {
+            "已暂停后台自动监听"
+        },
+    );
+    Ok(cfg.clone())
+}
+
+#[tauri::command]
+fn set_app_auto_proxy(
+    state: State<'_, AppState>,
+    id: String,
+    enabled: bool,
+) -> Result<AppConfig, String> {
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "内部状态锁异常".to_string())?;
+    let entry = cfg
+        .apps
+        .iter_mut()
+        .find(|a| a.id == id)
+        .ok_or_else(|| "未找到指定应用".to_string())?;
+    entry.auto_proxy = enabled;
+    let name = entry.name.clone();
+    save_config_atomic(&state.config_path, &cfg)?;
+    state.logs.push(
+        "info",
+        "watcher",
+        format!(
+            "{} 自动监听接管已{}",
+            name,
+            if enabled { "开启" } else { "关闭" }
+        ),
+    );
     Ok(cfg.clone())
 }
 
@@ -84,6 +149,7 @@ fn add_apps_from_paths(state: State<'_, AppState>, paths: Vec<String>) -> Result
                     working_dir: resolved.working_dir,
                     icon_base64: resolved.icon_base64,
                     added_at: unix_timestamp_secs(),
+                    auto_proxy: true,
                 });
             }
             Err(e) => errors.push(e),
@@ -160,15 +226,24 @@ fn launch_app(
         (app, cfg.proxy_addr.clone())
     };
 
-    let result = match launch_with_proxy(
+    if let Ok(mut launching) = state.launching_apps.lock() {
+        launching.insert(id.clone());
+    }
+
+    let launch_res = launch_with_proxy(
         &app_handle,
         &entry.exe_path,
         &entry.args,
         &entry.working_dir,
         &proxy_addr,
-    ) {
+    );
+
+    let result = match launch_res {
         Ok(res) => res,
         Err(err) => {
+            if let Ok(mut launching) = state.launching_apps.lock() {
+                launching.remove(&id);
+            }
             state.logs.push(
                 "error",
                 "injector",
@@ -178,6 +253,13 @@ fn launch_app(
         }
     };
 
+    if let Ok(mut mon) = state.monitor.lock() {
+        mon.register_launch(id.clone(), result.pid);
+    }
+    if let Ok(mut launching) = state.launching_apps.lock() {
+        launching.remove(&id);
+    }
+
     state.logs.push(
         "info",
         "injector",
@@ -186,10 +268,6 @@ fn launch_app(
             entry.name, result.pid, result.arch, proxy_addr
         ),
     );
-
-    if let Ok(mut mon) = state.monitor.lock() {
-        mon.register_launch(id, result.pid);
-    }
 
     Ok(result)
 }
@@ -272,33 +350,92 @@ pub fn run() {
             }
 
             let logs = Arc::new(LogStore::default());
-            if let Some(udp_addr) = start_udp_log_listener(logs.clone()) {
+            let udp_addr = start_udp_log_listener(logs.clone());
+            if let Some(ref addr) = udp_addr {
                 logs.push(
                     "info",
                     "engine",
-                    format!("代理遥测日志通道已就绪 (UDP {udp_addr})"),
+                    format!("代理遥测日志通道已就绪 (UDP {addr})"),
                 );
             } else {
                 logs.push("warn", "engine", "未能绑定本地 UDP 遥测端口，仅记录宿主事件");
             }
 
+            sync_runtime_config(&initial_config.proxy_addr, udp_addr.as_deref());
+
+            let config_arc = Arc::new(Mutex::new(initial_config));
+            let monitor_arc = Arc::new(Mutex::new(ProcessMonitor::default()));
+            let launching_arc = Arc::new(Mutex::new(HashSet::new()));
+
             app.manage(AppState {
                 config_path,
-                config: Mutex::new(initial_config),
-                monitor: Mutex::new(ProcessMonitor::default()),
-                logs,
+                config: config_arc.clone(),
+                monitor: monitor_arc.clone(),
+                launching_apps: launching_arc.clone(),
+                logs: logs.clone(),
             });
 
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.unminimize();
-                let _ = win.show();
-                let _ = win.set_focus();
+            start_auto_watcher(
+                app.handle().clone(),
+                config_arc,
+                monitor_arc,
+                launching_arc,
+                logs.clone(),
+            );
+            logs.push(
+                "info",
+                "watcher",
+                "后台进程自动监听服务已启动，添加应用后可直接从外部启动",
+            );
+
+            // System tray icon & menu
+            let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                .menu(&tray_menu)
+                .tooltip("AppProxy Launcher")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => show_main_window(app),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| match event {
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    }
+                    | TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    } => {
+                        show_main_window(tray.app_handle());
+                    }
+                    _ => {}
+                });
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
             }
+            let _tray = tray_builder.build(app)?;
+
+            show_main_window(app.handle());
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_proxy_addr,
+            set_auto_watch,
+            set_app_auto_proxy,
             add_apps_from_paths,
             update_app_entry,
             remove_app,

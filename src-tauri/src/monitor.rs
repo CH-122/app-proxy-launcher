@@ -42,6 +42,20 @@ impl ProcessMonitor {
         );
     }
 
+    pub fn register_attached(&mut self, app_id: String, pid: u32) {
+        if let Some(existing) = self.tracked.get_mut(&app_id) {
+            existing.known_pids.insert(pid);
+        } else {
+            self.register_launch(app_id, pid);
+        }
+    }
+
+    pub fn is_pid_tracked(&self, pid: u32) -> bool {
+        self.tracked
+            .values()
+            .any(|entry| entry.root_pid == pid || entry.known_pids.contains(&pid))
+    }
+
     pub fn poll_statuses(&mut self) -> HashMap<String, ProcessStatus> {
         if self.tracked.is_empty() {
             return HashMap::new();

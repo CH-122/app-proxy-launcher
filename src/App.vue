@@ -12,10 +12,12 @@ interface AppEntry {
   workingDir: string;
   iconBase64: string | null;
   addedAt: number;
+  autoProxy: boolean;
 }
 
 interface AppConfig {
   proxyAddr: string;
+  autoWatch: boolean;
   apps: AppEntry[];
 }
 
@@ -55,6 +57,7 @@ type DrawerTab = "proxy" | "apps" | "logs";
 const apps = ref<AppEntry[]>([]);
 const proxyAddr = ref("127.0.0.1:7897");
 const savedProxyAddr = ref("127.0.0.1:7897");
+const autoWatch = ref(true);
 const statuses = ref<Record<string, ProcessStatus>>({});
 const launchingIds = ref<Record<string, boolean>>({});
 const isDragging = ref(false);
@@ -109,9 +112,15 @@ const bottomStatus = computed(() => {
       text: `代理引擎运行中 · 正在接管 ${runningApps} 个应用 (共 ${totalProcesses} 个子进程)`,
     };
   }
+  if (autoWatch.value) {
+    return {
+      healthy: true,
+      text: "自动监听中 · 外部启动已添加应用时自动注入代理，关闭窗口将最小化至托盘",
+    };
+  }
   return {
     healthy: true,
-    text: "代理引擎就绪 · 点击卡片「启动」以代理运行目标程序",
+    text: "代理引擎就绪 · 自动监听已暂停，点击卡片「启动」以代理运行目标程序",
   };
 });
 
@@ -145,6 +154,7 @@ async function loadConfig() {
     const cfg = await invoke<AppConfig>("get_config");
     proxyAddr.value = cfg.proxyAddr;
     savedProxyAddr.value = cfg.proxyAddr;
+    autoWatch.value = cfg.autoWatch ?? true;
     apps.value = cfg.apps;
   } catch (err) {
     pushToast("error", `加载配置失败: ${String(err)}`);
@@ -194,6 +204,33 @@ async function saveProxy() {
   }
 }
 
+async function toggleAutoWatch() {
+  const next = !autoWatch.value;
+  try {
+    const cfg = await invoke<AppConfig>("set_auto_watch", { enabled: next });
+    autoWatch.value = cfg.autoWatch;
+    pushToast("info", cfg.autoWatch ? "已开启后台自动监听" : "已暂停后台自动监听");
+    await fetchLogs(drawerOpen.value && drawerTab.value === "logs");
+  } catch (err) {
+    pushToast("error", `切换自动监听失败: ${String(err)}`);
+  }
+}
+
+async function toggleAppAutoProxy(app: AppEntry) {
+  const next = !app.autoProxy;
+  try {
+    const cfg = await invoke<AppConfig>("set_app_auto_proxy", {
+      id: app.id,
+      enabled: next,
+    });
+    apps.value = cfg.apps;
+    pushToast("info", `${app.name} 自动监听已${next ? "开启" : "关闭"}`);
+    await fetchLogs(drawerOpen.value && drawerTab.value === "logs");
+  } catch (err) {
+    pushToast("error", `更新应用监听状态失败: ${String(err)}`);
+  }
+}
+
 async function testProxy() {
   await probeProxy(false);
 }
@@ -233,7 +270,7 @@ function logColorClass(entry: LogEntry): string {
   if (entry.level === "error") return "is-error";
   if (entry.level === "warn") return "is-warn";
   if (entry.source === "socks5" || entry.source === "connectex") return "is-socks";
-  if (entry.source === "injector" || entry.source === "process") return "is-proc";
+  if (entry.source === "injector" || entry.source === "process" || entry.source === "watcher") return "is-proc";
   return "is-default";
 }
 
@@ -471,6 +508,16 @@ onUnmounted(() => {
             {{ isTestingProxy ? "测试中..." : "测试代理" }}
           </button>
 
+          <button
+            class="btn btn-watch"
+            :class="{ 'is-active': autoWatch }"
+            :title="autoWatch ? '后台自动监听外部启动的应用，点击可暂停' : '自动监听已暂停，点击开启'"
+            @click="toggleAutoWatch"
+          >
+            <span class="watch-dot"></span>
+            {{ autoWatch ? "自动监听: 开" : "自动监听: 关" }}
+          </button>
+
           <button class="btn btn-primary" @click="browseApps">
             + 添加应用
           </button>
@@ -489,7 +536,7 @@ onUnmounted(() => {
           </svg>
         </div>
         <h2>拖入 .exe 或 .lnk 文件到此处</h2>
-        <p>或者点击此区域选择本地应用程序。启动后将强制其自身及所有子进程走指定的本地 SOCKS5 代理。</p>
+        <p>或者点击此区域选择本地应用程序。添加后即可在后台自动监听其启动并强制走代理，也可在此直接点击启动。</p>
       </div>
 
       <!-- Apps Grid -->
@@ -553,6 +600,16 @@ onUnmounted(() => {
               @click="stopApp(app)"
             >
               结束进程树
+            </button>
+
+            <button
+              class="btn btn-auto-pill"
+              :class="{ 'is-on': app.autoProxy && autoWatch }"
+              :title="app.autoProxy ? '从外部启动该软件时自动注入代理（点击关闭）' : '仅手动从此处启动时走代理（点击开启自动监听）'"
+              @click="toggleAppAutoProxy(app)"
+            >
+              <span class="watch-dot"></span>
+              {{ app.autoProxy ? "自动接管" : "仅手动" }}
             </button>
 
             <div class="spacer"></div>
@@ -1701,5 +1758,52 @@ onUnmounted(() => {
 
 .toast-info {
   border-color: rgba(99, 102, 241, 0.45);
+}
+
+.btn-watch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: rgba(148, 163, 184, 0.12);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.btn-watch.is-active {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.4);
+  color: #6ee7b7;
+}
+
+.watch-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.55;
+}
+
+.btn-watch.is-active .watch-dot,
+.btn-auto-pill.is-on .watch-dot {
+  opacity: 1;
+  box-shadow: 0 0 6px currentColor;
+}
+
+.btn-auto-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  font-size: 12px;
+  border-radius: 7px;
+  background: rgba(148, 163, 184, 0.1);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.btn-auto-pill.is-on {
+  background: rgba(16, 185, 129, 0.12);
+  border-color: rgba(16, 185, 129, 0.35);
+  color: #6ee7b7;
 }
 </style>

@@ -20,9 +20,10 @@ use windows::Win32::System::Memory::{
     VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
 };
 use windows::Win32::System::Threading::{
-    CreateProcessW, CreateRemoteThread, ResumeThread, TerminateProcess, WaitForSingleObject,
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
-    STARTUPINFOW,
+    CreateProcessW, CreateRemoteThread, OpenProcess, ResumeThread, TerminateProcess,
+    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+    PROCESS_CREATE_THREAD, PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION,
+    PROCESS_VM_READ, PROCESS_VM_WRITE, STARTUPINFOW,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +42,29 @@ pub struct LaunchResult {
 pub fn strip_verbatim_prefix(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
     PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
+}
+
+/// Writes the active proxy and UDP telemetry addresses into a well-known temp file
+/// so DLLs injected into externally launched processes (without inherited env vars)
+/// can still pick up the current settings.
+pub fn sync_runtime_config(proxy_addr: &str, log_addr: Option<&str>) {
+    let path = env::temp_dir().join("appproxy_launcher_runtime.ini");
+    let tmp_path = env::temp_dir().join(format!(
+        "appproxy_launcher_runtime_{}.tmp",
+        std::process::id()
+    ));
+    let mut content = format!("MY_PROXY_ADDR={}\n", proxy_addr.trim());
+    if let Some(log) = log_addr {
+        if !log.trim().is_empty() {
+            content.push_str(&format!("MY_PROXY_LOG_ADDR={}\n", log.trim()));
+        }
+    }
+    if let Ok(mut file) = File::create(&tmp_path) {
+        if file.write_all(content.as_bytes()).is_ok() {
+            let _ = file.flush();
+            let _ = std::fs::rename(&tmp_path, &path);
+        }
+    }
 }
 
 pub fn detect_pe_arch(exe_path: &Path) -> Result<PeArch, String> {
@@ -352,6 +376,138 @@ fn launch_and_inject_x86(
         .trim()
         .parse::<u32>()
         .map_err(|e| format!("解析 32 位进程 PID 失败 ({stdout}): {e}"))
+}
+
+pub fn attach_existing_process(
+    app_handle: &AppHandle,
+    pid: u32,
+    exe_path: &str,
+) -> Result<String, String> {
+    let clean_exe = strip_verbatim_prefix(Path::new(exe_path));
+    if !clean_exe.exists() {
+        return Err(format!("可执行文件不存在: {}", clean_exe.display()));
+    }
+
+    let arch = detect_pe_arch(&clean_exe)?;
+    match arch {
+        PeArch::X64 => {
+            let dll_path = resolve_resource_file(app_handle, "hook_x64.dll")?;
+            attach_x64_pid(pid, &dll_path.to_string_lossy())?;
+            Ok("x64".to_string())
+        }
+        PeArch::X86 => {
+            let dll_path = resolve_resource_file(app_handle, "hook_x86.dll")?;
+            let helper_path = resolve_resource_file(app_handle, "inject_helper_x86.exe")?;
+            attach_x86_pid(&helper_path, pid, &dll_path.to_string_lossy())?;
+            Ok("x86".to_string())
+        }
+    }
+}
+
+pub fn attach_x64_pid(pid: u32, dll_path: &str) -> Result<(), String> {
+    let dll_wide = to_wide_null(dll_path);
+    let byte_len = dll_wide.len() * size_of::<u16>();
+
+    unsafe {
+        let h_process = OpenProcess(
+            PROCESS_CREATE_THREAD
+                | PROCESS_QUERY_INFORMATION
+                | PROCESS_VM_OPERATION
+                | PROCESS_VM_WRITE
+                | PROCESS_VM_READ,
+            false,
+            pid,
+        )
+        .map_err(|e| format!("OpenProcess({pid}) 失败 (若目标为管理员权限进程，请以管理员身份运行本程序): {e}"))?;
+
+        let remote_mem = VirtualAllocEx(
+            h_process,
+            None,
+            byte_len,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        );
+        if remote_mem.is_null() {
+            let err = GetLastError();
+            let _ = CloseHandle(h_process);
+            return Err(format!("VirtualAllocEx 失败: {err:?}"));
+        }
+
+        let mut written = 0usize;
+        if let Err(e) = WriteProcessMemory(
+            h_process,
+            remote_mem,
+            dll_wide.as_ptr() as *const core::ffi::c_void,
+            byte_len,
+            Some(&mut written),
+        ) {
+            let _ = VirtualFreeEx(h_process, remote_mem, 0, MEM_RELEASE);
+            let _ = CloseHandle(h_process);
+            return Err(format!("WriteProcessMemory 失败: {e}"));
+        }
+
+        let k32_wide = to_wide_null("kernel32.dll");
+        let k32 = GetModuleHandleW(PCWSTR(k32_wide.as_ptr())).map_err(|e| {
+            let _ = VirtualFreeEx(h_process, remote_mem, 0, MEM_RELEASE);
+            let _ = CloseHandle(h_process);
+            format!("GetModuleHandleW(kernel32.dll) 失败: {e}")
+        })?;
+        let load_lib = GetProcAddress(k32, windows::core::s!("LoadLibraryW"));
+        let Some(load_lib_fn) = load_lib else {
+            let _ = VirtualFreeEx(h_process, remote_mem, 0, MEM_RELEASE);
+            let _ = CloseHandle(h_process);
+            return Err("无法解析 LoadLibraryW 地址".to_string());
+        };
+
+        type ThreadProc = unsafe extern "system" fn(*mut core::ffi::c_void) -> u32;
+        let routine: ThreadProc = transmute(load_lib_fn);
+
+        let remote_thread: HANDLE = match CreateRemoteThread(
+            h_process,
+            None,
+            0,
+            Some(routine),
+            Some(remote_mem),
+            0,
+            None,
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = VirtualFreeEx(h_process, remote_mem, 0, MEM_RELEASE);
+                let _ = CloseHandle(h_process);
+                return Err(format!("CreateRemoteThread 注入失败: {e}"));
+            }
+        };
+
+        WaitForSingleObject(remote_thread, 5_000);
+        let _ = CloseHandle(remote_thread);
+        let _ = VirtualFreeEx(h_process, remote_mem, 0, MEM_RELEASE);
+        let _ = CloseHandle(h_process);
+        Ok(())
+    }
+}
+
+fn attach_x86_pid(helper_path: &Path, pid: u32, dll_path: &str) -> Result<(), String> {
+    let output = Command::new(helper_path)
+        .arg("--attach")
+        .arg(pid.to_string())
+        .arg(dll_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .output()
+        .map_err(|e| format!("启动 32 位附加注入助手失败: {e}"))?;
+
+    if !output.status.success() {
+        let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if err_msg.is_empty() {
+            format!("32 位附加注入失败 (退出码 {:?})", output.status.code())
+        } else {
+            err_msg
+        });
+    }
+    Ok(())
 }
 
 pub fn test_socks5_proxy(proxy_addr: &str) -> Result<u64, String> {

@@ -26,7 +26,7 @@ use windows_sys::Win32::Networking::WinSock::{
     WSAECONNREFUSED, WSAEWOULDBLOCK, WSAHOST_NOT_FOUND, WSA_IO_PENDING, WSA_NOT_ENOUGH_MEMORY,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
+use windows_sys::Win32::System::Environment::{GetEnvironmentVariableW, SetEnvironmentVariableW};
 use windows_sys::Win32::System::IO::{
     CreateIoCompletionPort, PostQueuedCompletionStatus, OVERLAPPED,
 };
@@ -70,13 +70,13 @@ static SOCKET_IOCP: Lazy<DashMap<usize, (usize, usize)>> = Lazy::new(DashMap::ne
 static PENDING_INJECT_THREADS: Lazy<DashMap<usize, usize>> = Lazy::new(DashMap::new);
 
 static PROXY_ADDR: Lazy<SocketAddrV4> = Lazy::new(|| {
-    read_env_var("MY_PROXY_ADDR")
+    read_config_var("MY_PROXY_ADDR")
         .and_then(|s| s.trim().parse::<SocketAddrV4>().ok())
         .unwrap_or_else(|| SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 7897))
 });
 
 static LOG_SOCKET: Lazy<Option<(UdpSocket, SocketAddrV4)>> = Lazy::new(|| {
-    let addr_str = read_env_var("MY_PROXY_LOG_ADDR")?;
+    let addr_str = read_config_var("MY_PROXY_LOG_ADDR")?;
     let addr: SocketAddrV4 = addr_str.trim().parse().ok()?;
     let sock = UdpSocket::bind("127.0.0.1:0").ok()?;
     let _ = sock.set_nonblocking(true);
@@ -243,6 +243,47 @@ fn read_env_var(name: &str) -> Option<String> {
         return None;
     }
     Some(OsString::from_wide(&buf[..len as usize]).to_string_lossy().into_owned())
+}
+
+fn set_env_var(name: &str, value: &str) {
+    let mut wide_name: Vec<u16> = name.encode_utf16().collect();
+    wide_name.push(0);
+    let mut wide_val: Vec<u16> = value.encode_utf16().collect();
+    wide_val.push(0);
+    unsafe {
+        SetEnvironmentVariableW(wide_name.as_ptr(), wide_val.as_ptr());
+    }
+}
+
+fn read_runtime_config_var(name: &str) -> Option<String> {
+    let path = std::env::temp_dir().join("appproxy_launcher_runtime.ini");
+    let content = std::fs::read_to_string(path).ok()?;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim().eq_ignore_ascii_case(name) {
+                let val = v.trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_config_var(name: &str) -> Option<String> {
+    if let Some(val) = read_env_var(name) {
+        return Some(val);
+    }
+    if let Some(val) = read_runtime_config_var(name) {
+        set_env_var(name, &val);
+        return Some(val);
+    }
+    None
 }
 
 fn get_our_dll_path_wide() -> Option<Vec<u16>> {
@@ -1455,6 +1496,7 @@ pub unsafe extern "system" fn DllMain(
             OUR_HMODULE.store(hinst_dll as usize, Ordering::Release);
             DisableThreadLibraryCalls(hinst_dll);
             let _ = &*PROXY_ADDR;
+            let _ = read_config_var("MY_PROXY_LOG_ADDR");
             if install_hooks().is_err() {
                 remove_hooks();
                 return FALSE;

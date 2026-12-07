@@ -11,8 +11,10 @@ use windows_sys::Win32::System::Memory::{
     VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, CreateRemoteThread, ResumeThread, TerminateProcess, WaitForSingleObject,
-    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
+    CreateProcessW, CreateRemoteThread, OpenProcess, ResumeThread, TerminateProcess,
+    WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_CREATE_THREAD,
+    PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ,
+    PROCESS_VM_WRITE, STARTUPINFOW,
 };
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -47,7 +49,109 @@ fn strip_verbatim_prefix(path: &str) -> &str {
     path.strip_prefix(r"\\?\").unwrap_or(path)
 }
 
+fn attach_existing(pid: u32, dll_path: &str) {
+    let dll_wide = to_wide(strip_verbatim_prefix(dll_path));
+    let byte_len = dll_wide.len() * size_of::<u16>();
+
+    unsafe {
+        let h_process = OpenProcess(
+            PROCESS_CREATE_THREAD
+                | PROCESS_QUERY_INFORMATION
+                | PROCESS_VM_OPERATION
+                | PROCESS_VM_WRITE
+                | PROCESS_VM_READ,
+            FALSE,
+            pid,
+        );
+        if h_process.is_null() {
+            eprintln!("OpenProcess({pid}) failed: Win32 error {}", GetLastError());
+            std::process::exit(1);
+        }
+
+        let remote_mem = VirtualAllocEx(
+            h_process,
+            null(),
+            byte_len,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        );
+        if remote_mem.is_null() {
+            let err = GetLastError();
+            CloseHandle(h_process);
+            eprintln!("VirtualAllocEx failed: Win32 error {err}");
+            std::process::exit(1);
+        }
+
+        let mut written: usize = 0;
+        if WriteProcessMemory(
+            h_process,
+            remote_mem,
+            dll_wide.as_ptr() as *const core::ffi::c_void,
+            byte_len,
+            &mut written,
+        ) == FALSE
+        {
+            let err = GetLastError();
+            VirtualFreeEx(h_process, remote_mem, 0, MEM_RELEASE);
+            CloseHandle(h_process);
+            eprintln!("WriteProcessMemory failed: Win32 error {err}");
+            std::process::exit(1);
+        }
+
+        let k32_wide = to_wide("kernel32.dll");
+        let k32 = GetModuleHandleW(k32_wide.as_ptr());
+        let load_lib = if k32.is_null() {
+            None
+        } else {
+            GetProcAddress(k32, b"LoadLibraryW\0".as_ptr())
+        };
+        let Some(load_lib_addr) = load_lib else {
+            VirtualFreeEx(h_process, remote_mem, 0, MEM_RELEASE);
+            CloseHandle(h_process);
+            eprintln!("GetProcAddress(LoadLibraryW) failed");
+            std::process::exit(1);
+        };
+
+        type ThreadRoutine = unsafe extern "system" fn(*mut core::ffi::c_void) -> u32;
+        let routine: ThreadRoutine = transmute(load_lib_addr);
+        let remote_thread = CreateRemoteThread(
+            h_process,
+            null(),
+            0,
+            Some(routine),
+            remote_mem,
+            0,
+            null_mut(),
+        );
+        if remote_thread.is_null() {
+            let err = GetLastError();
+            VirtualFreeEx(h_process, remote_mem, 0, MEM_RELEASE);
+            CloseHandle(h_process);
+            eprintln!("CreateRemoteThread failed: Win32 error {err}");
+            std::process::exit(1);
+        }
+
+        WaitForSingleObject(remote_thread, 5_000);
+        CloseHandle(remote_thread);
+        VirtualFreeEx(h_process, remote_mem, 0, MEM_RELEASE);
+        CloseHandle(h_process);
+    }
+}
+
 fn main() {
+    let cli_args: Vec<String> = env::args().collect();
+    if cli_args.len() >= 4 && cli_args[1] == "--attach" {
+        let pid: u32 = match cli_args[2].trim().parse() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("invalid pid '{}': {e}", cli_args[2]);
+                std::process::exit(1);
+            }
+        };
+        attach_existing(pid, &cli_args[3]);
+        return;
+    }
+
     // Expect 5 newline-delimited fields on stdin:
     // line 0: exe_path
     // line 1: args (may be empty)

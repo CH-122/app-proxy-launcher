@@ -3,6 +3,10 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppEntry {
@@ -13,12 +17,16 @@ pub struct AppEntry {
     pub working_dir: String,
     pub icon_base64: Option<String>,
     pub added_at: u64,
+    #[serde(default = "default_true")]
+    pub auto_proxy: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     pub proxy_addr: String,
+    #[serde(default = "default_true")]
+    pub auto_watch: bool,
     pub apps: Vec<AppEntry>,
 }
 
@@ -26,6 +34,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             proxy_addr: "127.0.0.1:7897".to_string(),
+            auto_watch: true,
             apps: Vec::new(),
         }
     }
@@ -79,6 +88,7 @@ mod tests {
 
         let cfg = AppConfig {
             proxy_addr: "127.0.0.1:7897".to_string(),
+            auto_watch: true,
             apps: vec![AppEntry {
                 id: "test-1".to_string(),
                 name: "Notepad".to_string(),
@@ -87,6 +97,7 @@ mod tests {
                 working_dir: r"C:\Windows\System32".to_string(),
                 icon_base64: None,
                 added_at: 123456,
+                auto_proxy: true,
             }],
         };
 
