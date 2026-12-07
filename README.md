@@ -162,3 +162,29 @@ cargo test
 2. **单实例应用（如 Electron / 浏览器）**：若目标程序（例如 Chrome、VS Code、Antigravity 等）已在系统后台打开，直接再次启动会激活已有无代理进程。请先完全退出旧实例后再从本启动器点击「启动」。
 3. **跨架构子进程**：64 位父进程直接拉起 32 位子进程（或相反）时，内联 `CreateRemoteThread(LoadLibraryW)` 会自动跳过并向「3. 通用与日志」发送一条橙色告警日志。
 4. **受保护进程与纯内核/直接系统调用程序**：带内核反作弊（PPL / EAC / BattlEye）的进程会拒绝用户态远程线程注入；少数绕过 `ws2_32.dll` 直接发起系统调用的原生程序建议配合系统 TUN 模式使用。
+
+---
+
+## macOS 支持（`feat/macos-support`）
+
+由于 macOS 的 SIP 与 Hardened Runtime 限制，macOS 版本采用**免 TUN、零系统权限的轻量代理启动方案**，并提供 Spotlight 式快速启动体验：
+
+- **代理启动机制**：直接拉起 `.app/Contents/MacOS/<binary>` 并注入 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`（及小写变量）和 `NO_PROXY`；自动识别 Electron / Chromium / CEF 应用并附加 `--proxy-server=socks5://<proxy>` 与 `--host-resolver-rules` 参数。
+- **已安装应用选择器**：点击「+ 添加应用」自动扫描 `/Applications`、`~/Applications` 与 `/System/Applications` 中的 `.app`，支持搜索、多选添加与图标解析（`Info.plist` + `sips`），也支持通过「浏览本地文件…」选取任意二进制。
+- **Spotlight 式全局快速启动框**：默认通过全局快捷键 `Alt+Space`（macOS 为 `Option+Space`，可在「全局设置与管理 → 1. 代理与网络」自定义）随时呼出搜索浮窗，支持模糊搜索已添加应用及本机应用，方向键选择后回车即可自动添加并带代理启动。
+- **顶部菜单栏（Menu Bar）快捷列表**：点击顶部状态栏图标即可直接从下拉菜单一键代理启动常用应用，或显示主窗口。
+
+### macOS 本地构建
+
+```bash
+# 1. 安装依赖（需 Xcode Command Line Tools、Rust 工具链与 Bun）
+bun install
+
+# 2. 开发模式运行
+bun run tauri dev
+
+# 3. 构建 macOS .app / .dmg
+bun run tauri build
+```
+
+> **提示**：对于 Electron / 浏览器等单实例应用，若已在后台无代理运行，请先 `Cmd + Q` 完全退出后再通过快速启动框、菜单栏或主界面启动。

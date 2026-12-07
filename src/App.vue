@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 
@@ -18,7 +19,22 @@ interface AppEntry {
 interface AppConfig {
   proxyAddr: string;
   autoWatch: boolean;
+  quickLaunchShortcut: string;
   apps: AppEntry[];
+}
+
+interface InstalledAppItem {
+  name: string;
+  appPath: string;
+  exePath: string;
+  isElectron: boolean;
+}
+
+interface PlatformInfo {
+  os: string;
+  supportsAutoWatch: boolean;
+  supportsInstalledAppScan: boolean;
+  defaultShortcut: string;
 }
 
 interface ProcessStatus {
@@ -58,6 +74,14 @@ const apps = ref<AppEntry[]>([]);
 const proxyAddr = ref("127.0.0.1:7897");
 const savedProxyAddr = ref("127.0.0.1:7897");
 const autoWatch = ref(true);
+const quickLaunchShortcut = ref("Alt+Space");
+const savedQuickLaunchShortcut = ref("Alt+Space");
+const platformInfo = ref<PlatformInfo>({
+  os: "windows",
+  supportsAutoWatch: true,
+  supportsInstalledAppScan: false,
+  defaultShortcut: "Alt+Space",
+});
 const statuses = ref<Record<string, ProcessStatus>>({});
 const launchingIds = ref<Record<string, boolean>>({});
 const isDragging = ref(false);
@@ -65,6 +89,14 @@ const isTestingProxy = ref(false);
 const proxyConnected = ref(false);
 const proxyLatencyMs = ref<number | null>(null);
 const proxyTestError = ref<string | null>(null);
+
+const appPickerOpen = ref(false);
+const installedApps = ref<InstalledAppItem[]>([]);
+const installedSearch = ref("");
+const selectedAppPaths = ref<string[]>([]);
+const isScanningApps = ref(false);
+const isAddingSelected = ref(false);
+const pickerSearchInput = ref<HTMLInputElement | null>(null);
 
 const editingApp = ref<AppEntry | null>(null);
 const editName = ref("");
@@ -83,6 +115,40 @@ let nextToastId = 1;
 let pollTimer: number | null = null;
 let healthTimer: number | null = null;
 let unlistenDragDrop: (() => void) | null = null;
+let unlistenAppsUpdated: UnlistenFn | null = null;
+
+const isMac = computed(() => platformInfo.value.os === "macos");
+
+const shortcutDirty = computed(
+  () =>
+    quickLaunchShortcut.value.trim().length > 0 &&
+    quickLaunchShortcut.value.trim() !== savedQuickLaunchShortcut.value
+);
+
+const savedExeSet = computed(() => {
+  const set = new Set<string>();
+  for (const app of apps.value) {
+    set.add(isMac.value ? app.exePath : app.exePath.toLowerCase());
+  }
+  return set;
+});
+
+const filteredInstalledApps = computed(() => {
+  const q = installedSearch.value.trim().toLowerCase();
+  return installedApps.value
+    .filter(
+      (item) =>
+        !q ||
+        item.name.toLowerCase().includes(q) ||
+        item.appPath.toLowerCase().includes(q)
+    )
+    .map((item) => ({
+      ...item,
+      alreadyAdded: savedExeSet.value.has(
+        isMac.value ? item.exePath : item.exePath.toLowerCase()
+      ),
+    }));
+});
 
 const runningSummary = computed(() => {
   let runningApps = 0;
@@ -110,6 +176,12 @@ const bottomStatus = computed(() => {
     return {
       healthy: true,
       text: `代理引擎运行中 · 正在接管 ${runningApps} 个应用 (共 ${totalProcesses} 个子进程)`,
+    };
+  }
+  if (!platformInfo.value.supportsAutoWatch) {
+    return {
+      healthy: true,
+      text: `代理引擎就绪 · 按 ${savedQuickLaunchShortcut.value} 或点击顶部菜单栏图标快速代理启动`,
     };
   }
   if (autoWatch.value) {
@@ -149,15 +221,39 @@ function pushToast(kind: ToastItem["kind"], message: string) {
   }, 4200);
 }
 
+async function loadPlatformInfo() {
+  try {
+    platformInfo.value = await invoke<PlatformInfo>("get_platform_info");
+  } catch {
+    // keep default
+  }
+}
+
 async function loadConfig() {
   try {
     const cfg = await invoke<AppConfig>("get_config");
     proxyAddr.value = cfg.proxyAddr;
     savedProxyAddr.value = cfg.proxyAddr;
-    autoWatch.value = cfg.autoWatch ?? true;
+    autoWatch.value = cfg.autoWatch ?? platformInfo.value.supportsAutoWatch;
+    quickLaunchShortcut.value = cfg.quickLaunchShortcut || "Alt+Space";
+    savedQuickLaunchShortcut.value = quickLaunchShortcut.value;
     apps.value = cfg.apps;
   } catch (err) {
     pushToast("error", `加载配置失败: ${String(err)}`);
+  }
+}
+
+async function saveQuickLaunchShortcut() {
+  try {
+    const cfg = await invoke<AppConfig>("set_quick_launch_shortcut", {
+      shortcut: quickLaunchShortcut.value,
+    });
+    quickLaunchShortcut.value = cfg.quickLaunchShortcut;
+    savedQuickLaunchShortcut.value = cfg.quickLaunchShortcut;
+    pushToast("success", `快速启动快捷键已保存为 ${cfg.quickLaunchShortcut}`);
+    await fetchLogs(drawerOpen.value && drawerTab.value === "logs");
+  } catch (err) {
+    pushToast("error", String(err));
   }
 }
 
@@ -286,9 +382,16 @@ async function switchDrawerTab(tab: DrawerTab) {
 }
 
 async function addPaths(paths: string[]) {
-  const valid = paths.filter((p) => /\.(exe|lnk)$/i.test(p.trim()));
+  const valid = isMac.value
+    ? paths.map((p) => p.trim()).filter((p) => p.length > 0)
+    : paths.filter((p) => /\.(exe|lnk)$/i.test(p.trim()));
   if (valid.length === 0) {
-    pushToast("error", "请拖入或选择 .exe 可执行文件或 .lnk 快捷方式");
+    pushToast(
+      "error",
+      isMac.value
+        ? "请选择 .app 应用程序或可执行文件"
+        : "请拖入或选择 .exe 可执行文件或 .lnk 快捷方式"
+    );
     return;
   }
   try {
@@ -301,18 +404,81 @@ async function addPaths(paths: string[]) {
   }
 }
 
+async function openAddApps() {
+  if (platformInfo.value.supportsInstalledAppScan) {
+    await openAppPicker();
+  } else {
+    await browseApps();
+  }
+}
+
+async function openAppPicker() {
+  appPickerOpen.value = true;
+  installedSearch.value = "";
+  selectedAppPaths.value = [];
+  isScanningApps.value = true;
+  try {
+    installedApps.value = await invoke<InstalledAppItem[]>("list_installed_apps");
+  } catch (err) {
+    pushToast("error", `扫描本机应用失败: ${String(err)}`);
+  } finally {
+    isScanningApps.value = false;
+    await nextTick();
+    pickerSearchInput.value?.focus();
+  }
+}
+
+function closeAppPicker() {
+  appPickerOpen.value = false;
+}
+
+function togglePickApp(appPath: string) {
+  if (selectedAppPaths.value.includes(appPath)) {
+    selectedAppPaths.value = selectedAppPaths.value.filter((p) => p !== appPath);
+  } else {
+    selectedAppPaths.value = [...selectedAppPaths.value, appPath];
+  }
+}
+
+async function addSingleInstalledApp(item: InstalledAppItem) {
+  await addPaths([item.appPath]);
+}
+
+async function confirmPickedApps() {
+  if (selectedAppPaths.value.length === 0 || isAddingSelected.value) return;
+  isAddingSelected.value = true;
+  try {
+    await addPaths(selectedAppPaths.value);
+    closeAppPicker();
+  } finally {
+    isAddingSelected.value = false;
+  }
+}
+
+async function browseAppsFromPicker() {
+  closeAppPicker();
+  await browseApps();
+}
+
 async function browseApps() {
   try {
-    const selected = await open({
-      multiple: true,
-      title: "选择应用程序或快捷方式",
-      filters: [
-        {
-          name: "Windows 应用或快捷方式",
-          extensions: ["exe", "lnk"],
-        },
-      ],
-    });
+    const selected = await open(
+      isMac.value
+        ? {
+            multiple: true,
+            title: "选择 macOS 应用程序 (.app) 或可执行文件",
+          }
+        : {
+            multiple: true,
+            title: "选择应用程序或快捷方式",
+            filters: [
+              {
+                name: "Windows 应用或快捷方式",
+                extensions: ["exe", "lnk"],
+              },
+            ],
+          }
+    );
     if (!selected) return;
     const paths = Array.isArray(selected) ? selected : [selected];
     if (paths.length > 0) {
@@ -403,11 +569,17 @@ async function pollStatuses() {
 }
 
 onMounted(async () => {
+  await loadPlatformInfo();
   await loadConfig();
   await Promise.all([pollStatuses(), probeProxy(true), fetchLogs(false)]);
 
   pollTimer = window.setInterval(pollStatuses, 2000);
   healthTimer = window.setInterval(() => probeProxy(true), 5000);
+
+  unlistenAppsUpdated = await listen("apps-updated", async () => {
+    await loadConfig();
+    await pollStatuses();
+  });
 
   unlistenDragDrop = await getCurrentWebview().onDragDropEvent(async (event) => {
     if (event.payload.type === "enter" || event.payload.type === "over") {
@@ -433,6 +605,9 @@ onUnmounted(() => {
   if (unlistenDragDrop) {
     unlistenDragDrop();
   }
+  if (unlistenAppsUpdated) {
+    unlistenAppsUpdated();
+  }
 });
 </script>
 
@@ -448,7 +623,13 @@ onUnmounted(() => {
           </svg>
         </div>
         <h2>释放即可添加应用</h2>
-        <p>支持 Windows 可执行文件（.exe）与桌面快捷方式（.lnk）</p>
+        <p>
+          {{
+            isMac
+              ? "支持 macOS 应用程序（.app）与可执行文件"
+              : "支持 Windows 可执行文件（.exe）与桌面快捷方式（.lnk）"
+          }}
+        </p>
       </div>
     </div>
 
@@ -470,7 +651,13 @@ onUnmounted(() => {
                 {{ runningSummary.runningApps }} 个应用运行中 · {{ runningSummary.totalProcesses }} 进程
               </span>
             </div>
-            <p class="brand-sub">免驱动 · 按应用独立走代理 · 子进程自动跟随</p>
+            <p class="brand-sub">
+              {{
+                isMac
+                  ? `环境变量 + Electron 参数代理 · 全局快捷键 ${savedQuickLaunchShortcut} 快速启动`
+                  : "免驱动 · 按应用独立走代理 · 子进程自动跟随"
+              }}
+            </p>
           </div>
         </div>
 
@@ -509,6 +696,7 @@ onUnmounted(() => {
           </button>
 
           <button
+            v-if="platformInfo.supportsAutoWatch"
             class="btn btn-watch"
             :class="{ 'is-active': autoWatch }"
             :title="autoWatch ? '后台自动监听外部启动的应用，点击可暂停' : '自动监听已暂停，点击开启'"
@@ -518,7 +706,7 @@ onUnmounted(() => {
             {{ autoWatch ? "自动监听: 开" : "自动监听: 关" }}
           </button>
 
-          <button class="btn btn-primary" @click="browseApps">
+          <button class="btn btn-primary" @click="openAddApps">
             + 添加应用
           </button>
         </div>
@@ -528,15 +716,21 @@ onUnmounted(() => {
     <!-- Main Content -->
     <main class="main-area">
       <!-- Empty State Dropzone -->
-      <div v-if="apps.length === 0" class="empty-dropzone" @click="browseApps">
+      <div v-if="apps.length === 0" class="empty-dropzone" @click="openAddApps">
         <div class="empty-icon">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
             <rect x="3" y="3" width="18" height="18" rx="4" />
             <path d="M12 8v8m-4-4h8" stroke-linecap="round" />
           </svg>
         </div>
-        <h2>拖入 .exe 或 .lnk 文件到此处</h2>
-        <p>或者点击此区域选择本地应用程序。添加后即可在后台自动监听其启动并强制走代理，也可在此直接点击启动。</p>
+        <h2>{{ isMac ? "选择本机应用或拖入 .app 到此处" : "拖入 .exe 或 .lnk 文件到此处" }}</h2>
+        <p>
+          {{
+            isMac
+              ? `点击此区域从本机应用列表挑选软件，或随时按 ${savedQuickLaunchShortcut} 呼出 Spotlight 快速启动框带代理启动。`
+              : "或者点击此区域选择本地应用程序。添加后即可在后台自动监听其启动并强制走代理，也可在此直接点击启动。"
+          }}
+        </p>
       </div>
 
       <!-- Apps Grid -->
@@ -592,7 +786,7 @@ onUnmounted(() => {
               :disabled="Boolean(launchingIds[app.id])"
               @click="launchApp(app)"
             >
-              {{ launchingIds[app.id] ? "注入启动中..." : "启动" }}
+              {{ launchingIds[app.id] ? (isMac ? "启动中..." : "注入启动中...") : "启动" }}
             </button>
 
             <button
@@ -604,6 +798,7 @@ onUnmounted(() => {
             </button>
 
             <button
+              v-if="platformInfo.supportsAutoWatch"
               class="btn btn-auto-pill"
               :class="{ 'is-on': app.autoProxy && autoWatch }"
               :title="app.autoProxy ? '从外部启动该软件时自动注入代理（点击关闭）' : '仅手动从此处启动时走代理（点击开启自动监听）'"
@@ -693,10 +888,16 @@ onUnmounted(() => {
                 </span>
               </div>
               <div class="info-row">
-                <span class="info-label">劫持方式</span>
-                <span class="info-value">connect / WSAConnect / ConnectEx + Fake-IP</span>
+                <span class="info-label">代理方式</span>
+                <span class="info-value">
+                  {{
+                    isMac
+                      ? "HTTP/ALL_PROXY 环境变量 + Electron --proxy-server"
+                      : "connect / WSAConnect / ConnectEx + Fake-IP"
+                  }}
+                </span>
               </div>
-              <div class="info-row">
+              <div v-if="platformInfo.supportsAutoWatch || udpLogAddr" class="info-row">
                 <span class="info-label">遥测通道</span>
                 <span class="info-value mono">{{ udpLogAddr ?? "未启用" }}</span>
               </div>
@@ -716,17 +917,43 @@ onUnmounted(() => {
                 保存地址
               </button>
             </div>
+
+            <div class="drawer-divider"></div>
+
+            <label class="field">
+              <span>Spotlight 快速启动全局快捷键（如 Alt+Space、CommandOrControl+Shift+P）</span>
+              <input
+                v-model="quickLaunchShortcut"
+                type="text"
+                placeholder="Alt+Space"
+                @keyup.enter="saveQuickLaunchShortcut"
+              />
+            </label>
+
+            <div class="drawer-actions">
+              <button
+                class="btn btn-primary"
+                :disabled="!shortcutDirty"
+                @click="saveQuickLaunchShortcut"
+              >
+                保存快捷键
+              </button>
+            </div>
           </section>
 
           <!-- Tab 2: Apps Management -->
           <section v-else-if="drawerTab === 'apps'" class="drawer-section apps-manage-section">
             <div class="logs-toolbar">
               <span class="drawer-subtitle">已添加 {{ apps.length }} 个应用配置</span>
-              <button class="btn btn-primary btn-sm" @click="browseApps">+ 添加应用</button>
+              <button class="btn btn-primary btn-sm" @click="openAddApps">+ 添加应用</button>
             </div>
 
             <div v-if="apps.length === 0" class="logs-empty">
-              暂无应用配置，点击右上角「+ 添加应用」或拖入 .exe / .lnk 文件。
+              {{
+                isMac
+                  ? "暂无应用配置，点击右上角「+ 添加应用」选择软件，或拖入 .app。"
+                  : "暂无应用配置，点击右上角「+ 添加应用」或拖入 .exe / .lnk 文件。"
+              }}
             </div>
 
             <div v-else class="drawer-app-list">
@@ -785,6 +1012,74 @@ onUnmounted(() => {
           </section>
         </div>
       </aside>
+    </div>
+
+    <!-- Installed Apps Picker Modal (macOS) -->
+    <div v-if="appPickerOpen" class="modal-backdrop" @click.self="closeAppPicker">
+      <div class="modal-card picker-modal">
+        <div class="picker-header">
+          <h3>选择 macOS 应用程序</h3>
+          <button class="drawer-close-btn" title="关闭" @click="closeAppPicker">×</button>
+        </div>
+
+        <input
+          ref="pickerSearchInput"
+          v-model="installedSearch"
+          type="text"
+          class="picker-search"
+          placeholder="搜索已安装应用名称或路径…"
+        />
+
+        <div class="picker-list">
+          <div v-if="isScanningApps" class="picker-empty">正在扫描 /Applications 与 ~/Applications…</div>
+          <div v-else-if="filteredInstalledApps.length === 0" class="picker-empty">
+            未找到匹配应用，可点击左下角「浏览本地文件…」手动选择
+          </div>
+          <div
+            v-for="item in filteredInstalledApps"
+            :key="item.appPath"
+            class="picker-row"
+            :class="{ selected: selectedAppPaths.includes(item.appPath), disabled: item.alreadyAdded }"
+            @click="!item.alreadyAdded && togglePickApp(item.appPath)"
+          >
+            <input
+              type="checkbox"
+              class="picker-checkbox"
+              :checked="item.alreadyAdded || selectedAppPaths.includes(item.appPath)"
+              :disabled="item.alreadyAdded"
+              @click.stop="!item.alreadyAdded && togglePickApp(item.appPath)"
+            />
+            <div class="picker-meta">
+              <div class="picker-name-row">
+                <span class="picker-name">{{ item.name }}</span>
+                <span v-if="item.isElectron" class="picker-tag">Electron / Chromium</span>
+                <span v-if="item.alreadyAdded" class="picker-tag added">已添加</span>
+              </div>
+              <div class="picker-path">{{ item.appPath }}</div>
+            </div>
+            <button
+              v-if="!item.alreadyAdded"
+              class="btn btn-ghost btn-sm"
+              @click.stop="addSingleInstalledApp(item)"
+            >
+              + 添加
+            </button>
+          </div>
+        </div>
+
+        <div class="picker-footer">
+          <button class="btn btn-secondary" @click="browseAppsFromPicker">浏览本地文件…</button>
+          <div class="spacer"></div>
+          <button class="btn btn-secondary" @click="closeAppPicker">取消</button>
+          <button
+            class="btn btn-primary"
+            :disabled="selectedAppPaths.length === 0 || isAddingSelected"
+            @click="confirmPickedApps"
+          >
+            {{ isAddingSelected ? "添加中..." : `添加选中 (${selectedAppPaths.length})` }}
+          </button>
+        </div>
+      </div>
     </div>
 
     <!-- Edit Modal -->
@@ -1806,5 +2101,131 @@ onUnmounted(() => {
   background: rgba(16, 185, 129, 0.12);
   border-color: rgba(16, 185, 129, 0.35);
   color: #6ee7b7;
+}
+
+.drawer-divider {
+  height: 1px;
+  background: var(--border-subtle);
+  margin: 4px 0;
+}
+
+.picker-modal {
+  max-width: 580px;
+  max-height: 78vh;
+}
+
+.picker-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.picker-search {
+  background: var(--bg-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 9px 12px;
+  color: var(--text-primary);
+  outline: none;
+  font-size: 13px;
+}
+
+.picker-search:focus {
+  border-color: var(--border-accent);
+}
+
+.picker-list {
+  flex: 1;
+  min-height: 220px;
+  max-height: 44vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.picker-empty {
+  margin: auto 0;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 13px;
+  padding: 28px 12px;
+}
+
+.picker-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  background: var(--bg-primary);
+  border: 1px solid var(--border-subtle);
+  cursor: pointer;
+}
+
+.picker-row:hover:not(.disabled) {
+  border-color: rgba(148, 163, 184, 0.3);
+}
+
+.picker-row.selected {
+  border-color: var(--border-accent);
+  background: rgba(99, 102, 241, 0.12);
+}
+
+.picker-row.disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.picker-checkbox {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
+
+.picker-meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.picker-name-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.picker-name {
+  font-size: 13.5px;
+  font-weight: 500;
+}
+
+.picker-tag {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(96, 165, 250, 0.15);
+  color: #93c5fd;
+}
+
+.picker-tag.added {
+  background: rgba(16, 185, 129, 0.15);
+  color: #34d399;
+}
+
+.picker-path {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-family: "Cascadia Code", "SF Mono", "Consolas", monospace;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: 2px;
+}
+
+.picker-footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 </style>

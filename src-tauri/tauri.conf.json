@@ -12,12 +12,26 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "AppProxy Launcher",
         "width": 960,
         "height": 660,
         "minWidth": 760,
         "minHeight": 520,
         "dragDropEnabled": true
+      },
+      {
+        "label": "quick-launcher",
+        "title": "AppProxy Quick Launcher",
+        "url": "index.html?mode=quick-launcher",
+        "width": 620,
+        "height": 420,
+        "resizable": false,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false,
+        "center": true
       }
     ],
     "security": {
@@ -27,11 +41,6 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "resources": [
-      "resources/hook_x64.dll",
-      "resources/hook_x86.dll",
-      "resources/inject_helper_x86.exe"
-    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

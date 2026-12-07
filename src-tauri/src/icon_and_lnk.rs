@@ -1,22 +1,35 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use std::ffi::OsStr;
-use std::mem::{size_of, zeroed};
-use std::os::windows::ffi::OsStrExt;
+use serde::Serialize;
 use std::path::{Path, PathBuf};
+
+#[cfg(windows)]
+use std::ffi::OsStr;
+#[cfg(windows)]
+use std::mem::{size_of, zeroed};
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
 use windows::core::PCWSTR;
+#[cfg(windows)]
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
 };
+#[cfg(windows)]
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
+#[cfg(windows)]
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+#[cfg(windows)]
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
+#[cfg(windows)]
 use windows::Win32::UI::Shell::{
     SHGetFileInfoW, SHGetImageList, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SYSICONINDEX,
     SHIL_EXTRALARGE,
 };
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 
 #[derive(Debug, Clone)]
@@ -26,6 +39,15 @@ pub struct ResolvedApp {
     pub args: String,
     pub working_dir: String,
     pub icon_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledAppItem {
+    pub name: String,
+    pub app_path: String,
+    pub exe_path: String,
+    pub is_electron: bool,
 }
 
 pub fn strip_verbatim_prefix(p: &str) -> String {
@@ -43,12 +65,14 @@ pub fn normalize_existing_path(p: &str) -> String {
     }
 }
 
+#[cfg(windows)]
 fn to_wide_null(s: &str) -> Vec<u16> {
     let mut wide: Vec<u16> = OsStr::new(s).encode_wide().collect();
     wide.push(0);
     wide
 }
 
+#[cfg(windows)]
 pub fn resolve_dropped_path(raw_path: &str) -> Result<ResolvedApp, String> {
     let clean = strip_verbatim_prefix(raw_path.trim());
     let path = Path::new(&clean);
@@ -100,6 +124,7 @@ pub fn resolve_dropped_path(raw_path: &str) -> Result<ResolvedApp, String> {
     })
 }
 
+#[cfg(windows)]
 fn resolve_lnk_file(lnk_path: &Path) -> Result<(String, String, String, String), String> {
     let lnk = parselnk::Lnk::try_from(lnk_path)
         .map_err(|e| format!("解析 .lnk 快捷方式失败: {e:?}"))?;
@@ -161,6 +186,7 @@ fn resolve_lnk_file(lnk_path: &Path) -> Result<(String, String, String, String),
 }
 
 /// Extracts a 48x48 transparent PNG icon (data URI) from a Windows executable.
+#[cfg(windows)]
 pub fn extract_icon_base64(exe_path: &str) -> Option<String> {
     unsafe {
         let hr_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -178,6 +204,7 @@ pub fn extract_icon_base64(exe_path: &str) -> Option<String> {
     }
 }
 
+#[cfg(windows)]
 unsafe fn extract_icon_inner(exe_path: &str) -> Option<String> {
     let wide_path = to_wide_null(exe_path);
     let mut shfi: SHFILEINFOW = zeroed();
@@ -219,6 +246,7 @@ unsafe fn extract_icon_inner(exe_path: &str) -> Option<String> {
     png_bytes.map(|bytes| format!("data:image/png;base64,{}", STANDARD.encode(bytes)))
 }
 
+#[cfg(windows)]
 unsafe fn read_bitmap_bgra(hdc: HDC, hbm: HBITMAP, width: i32, height: i32) -> Option<Vec<u8>> {
     let mut bmi: BITMAPINFO = zeroed();
     bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
@@ -246,6 +274,7 @@ unsafe fn read_bitmap_bgra(hdc: HDC, hbm: HBITMAP, width: i32, height: i32) -> O
     }
 }
 
+#[cfg(windows)]
 unsafe fn hicon_to_png(hicon: HICON) -> Option<Vec<u8>> {
     let mut icon_info: ICONINFO = zeroed();
     if GetIconInfo(hicon, &mut icon_info).is_err() {
@@ -333,7 +362,321 @@ unsafe fn hicon_to_png(hicon: HICON) -> Option<Vec<u8>> {
     result
 }
 
-#[cfg(test)]
+/// Checks whether a `.app` bundle directory is Electron or Chromium-based.
+pub fn is_electron_or_chromium_bundle(app_bundle: &Path) -> bool {
+    let frameworks = app_bundle.join("Contents").join("Frameworks");
+    const KNOWN_FRAMEWORKS: [&str; 5] = [
+        "Electron Framework.framework",
+        "Chromium Embedded Framework.framework",
+        "Google Chrome Framework.framework",
+        "Microsoft Edge Framework.framework",
+        "Brave Browser Framework.framework",
+    ];
+    if KNOWN_FRAMEWORKS
+        .iter()
+        .any(|name| frameworks.join(name).exists())
+    {
+        return true;
+    }
+    app_bundle
+        .join("Contents")
+        .join("Resources")
+        .join("app.asar")
+        .exists()
+}
+
+/// Walks upward from an executable path inside `<Name>.app/Contents/MacOS/<bin>` to locate its enclosing `.app` bundle.
+pub fn find_enclosing_app_bundle(path: &Path) -> Option<PathBuf> {
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if p.extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+            && p.is_dir()
+        {
+            return Some(p.to_path_buf());
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn read_app_bundle_metadata(app_bundle: &Path) -> Result<(String, String, Option<String>), String> {
+    let plist_path = app_bundle.join("Contents").join("Info.plist");
+    let plist_val = plist::Value::from_file(&plist_path)
+        .map_err(|e| format!("读取 Info.plist 失败 ({}): {e}", plist_path.display()))?;
+    let dict = plist_val
+        .as_dictionary()
+        .ok_or_else(|| format!("Info.plist 格式无效: {}", plist_path.display()))?;
+
+    let fallback_name = app_bundle
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Application")
+        .to_string();
+
+    let name = dict
+        .get("CFBundleDisplayName")
+        .and_then(|v| v.as_string())
+        .or_else(|| dict.get("CFBundleName").and_then(|v| v.as_string()))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_name);
+
+    let executable_name = dict
+        .get("CFBundleExecutable")
+        .and_then(|v| v.as_string())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Info.plist 缺少 CFBundleExecutable: {}", plist_path.display()))?;
+
+    let exe_path = app_bundle
+        .join("Contents")
+        .join("MacOS")
+        .join(&executable_name);
+    if !exe_path.exists() {
+        return Err(format!("应用可执行文件不存在: {}", exe_path.display()));
+    }
+    let norm_exe = normalize_existing_path(&exe_path.to_string_lossy());
+
+    let icon_file = dict
+        .get("CFBundleIconFile")
+        .and_then(|v| v.as_string())
+        .or_else(|| dict.get("CFBundleIconName").and_then(|v| v.as_string()))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    Ok((name, norm_exe, icon_file))
+}
+
+#[cfg(target_os = "macos")]
+pub fn resolve_dropped_path(raw_path: &str) -> Result<ResolvedApp, String> {
+    let clean = strip_verbatim_prefix(raw_path.trim());
+    let path = Path::new(&clean);
+    if !path.exists() {
+        return Err(format!("路径不存在: {clean}"));
+    }
+
+    let is_app_bundle = path.is_dir()
+        && path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+
+    if is_app_bundle {
+        let (name, exe_path, _) = read_app_bundle_metadata(path)?;
+        let working_dir = Path::new(&exe_path)
+            .parent()
+            .map(|p| normalize_existing_path(&p.to_string_lossy()))
+            .unwrap_or_default();
+        let icon_base64 = extract_icon_base64(&clean);
+        return Ok(ResolvedApp {
+            name,
+            exe_path,
+            args: String::new(),
+            working_dir,
+            icon_base64,
+        });
+    }
+
+    if path.is_file() {
+        let norm_exe = normalize_existing_path(&clean);
+        let norm_path = Path::new(&norm_exe);
+        let name = norm_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Application")
+            .to_string();
+        let working_dir = norm_path
+            .parent()
+            .map(|p| normalize_existing_path(&p.to_string_lossy()))
+            .unwrap_or_default();
+        let icon_base64 = extract_icon_base64(&norm_exe);
+        return Ok(ResolvedApp {
+            name,
+            exe_path: norm_exe,
+            args: String::new(),
+            working_dir,
+            icon_base64,
+        });
+    }
+
+    Err(format!("请选择 .app 应用程序或可执行文件: {clean}"))
+}
+
+#[cfg(target_os = "macos")]
+pub fn extract_icon_base64(path_str: &str) -> Option<String> {
+    let clean = strip_verbatim_prefix(path_str.trim());
+    let path = Path::new(&clean);
+    let app_bundle = find_enclosing_app_bundle(path)?;
+    let (_, _, icon_file_opt) = read_app_bundle_metadata(&app_bundle).ok()?;
+
+    let resources_dir = app_bundle.join("Contents").join("Resources");
+    let mut icns_path = icon_file_opt.and_then(|name| {
+        let candidate = if name.to_ascii_lowercase().ends_with(".icns") {
+            resources_dir.join(&name)
+        } else {
+            resources_dir.join(format!("{name}.icns"))
+        };
+        if candidate.exists() {
+            Some(candidate)
+        } else {
+            None
+        }
+    });
+
+    if icns_path.is_none() {
+        if let Ok(entries) = std::fs::read_dir(&resources_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("icns"))
+                {
+                    icns_path = Some(p);
+                    break;
+                }
+            }
+        }
+    }
+
+    let icns = icns_path?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_png = std::env::temp_dir().join(format!(
+        "appproxy_icon_{}_{}.png",
+        std::process::id(),
+        nanos
+    ));
+
+    let output = std::process::Command::new("/usr/bin/sips")
+        .args(["-z", "48", "48", "-s", "format", "png"])
+        .arg(&icns)
+        .arg("--out")
+        .arg(&tmp_png)
+        .output()
+        .ok()?;
+
+    if !output.status.success() || !tmp_png.exists() {
+        let _ = std::fs::remove_file(&tmp_png);
+        return None;
+    }
+
+    let png_bytes = std::fs::read(&tmp_png).ok();
+    let _ = std::fs::remove_file(&tmp_png);
+    png_bytes.map(|bytes| format!("data:image/png;base64,{}", STANDARD.encode(bytes)))
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub fn resolve_dropped_path(raw_path: &str) -> Result<ResolvedApp, String> {
+    let clean = strip_verbatim_prefix(raw_path.trim());
+    let path = Path::new(&clean);
+    if !path.is_file() {
+        return Err(format!("可执行文件不存在: {clean}"));
+    }
+    let norm_exe = normalize_existing_path(&clean);
+    let norm_path = Path::new(&norm_exe);
+    let name = norm_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Application")
+        .to_string();
+    let working_dir = norm_path
+        .parent()
+        .map(|p| normalize_existing_path(&p.to_string_lossy()))
+        .unwrap_or_default();
+    Ok(ResolvedApp {
+        name,
+        exe_path: norm_exe,
+        args: String::new(),
+        working_dir,
+        icon_base64: None,
+    })
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub fn extract_icon_base64(_path_str: &str) -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+pub fn scan_installed_apps() -> Vec<InstalledAppItem> {
+    use std::collections::HashSet;
+
+    let mut roots = vec![
+        PathBuf::from("/Applications"),
+        PathBuf::from("/System/Applications"),
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        roots.push(PathBuf::from(home).join("Applications"));
+    }
+
+    let mut seen = HashSet::new();
+    let mut items = Vec::new();
+
+    fn visit_dir(
+        dir: &Path,
+        depth: usize,
+        seen: &mut HashSet<String>,
+        items: &mut Vec<InstalledAppItem>,
+    ) {
+        if depth > 2 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let is_app = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("app"));
+            if is_app {
+                let app_path = normalize_existing_path(&path.to_string_lossy());
+                if !seen.insert(app_path.clone()) {
+                    continue;
+                }
+                if let Ok((name, exe_path, _)) = read_app_bundle_metadata(&path) {
+                    items.push(InstalledAppItem {
+                        name,
+                        app_path,
+                        exe_path,
+                        is_electron: is_electron_or_chromium_bundle(&path),
+                    });
+                }
+            } else if depth < 2 {
+                visit_dir(&path, depth + 1, seen, items);
+            }
+        }
+    }
+
+    for root in roots {
+        if root.exists() {
+            visit_dir(&root, 0, &mut seen, &mut items);
+        }
+    }
+
+    items.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+    });
+    items
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn scan_installed_apps() -> Vec<InstalledAppItem> {
+    Vec::new()
+}
+
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 

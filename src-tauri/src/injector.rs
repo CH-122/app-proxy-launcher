@@ -1,24 +1,38 @@
 use serde::Serialize;
 use std::env;
-use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::mem::{size_of, transmute, zeroed};
 use std::net::{SocketAddrV4, TcpStream};
-use std::os::windows::ffi::OsStrExt;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use tauri::AppHandle;
+
+#[cfg(windows)]
+use std::ffi::OsStr;
+#[cfg(windows)]
+use std::mem::{size_of, transmute, zeroed};
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+#[cfg(windows)]
 use tauri::path::BaseDirectory;
-use tauri::{AppHandle, Manager};
+#[cfg(windows)]
+use tauri::Manager;
+#[cfg(windows)]
 use windows::core::{PCWSTR, PWSTR};
+#[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+#[cfg(windows)]
 use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+#[cfg(windows)]
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+#[cfg(windows)]
 use windows::Win32::System::Memory::{
     VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
 };
+#[cfg(windows)]
 use windows::Win32::System::Threading::{
     CreateProcessW, CreateRemoteThread, OpenProcess, ResumeThread, TerminateProcess,
     WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
@@ -26,6 +40,7 @@ use windows::Win32::System::Threading::{
     PROCESS_VM_READ, PROCESS_VM_WRITE, STARTUPINFOW,
 };
 
+#[cfg(windows)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeArch {
     X64,
@@ -42,6 +57,59 @@ pub struct LaunchResult {
 pub fn strip_verbatim_prefix(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
     PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
+}
+
+/// Splits a shell-style argument string into individual arguments, supporting
+/// single quotes, double quotes, and backslash escapes outside single quotes.
+pub fn split_args(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut has_token = false;
+
+    for ch in input.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            has_token = true;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            escaped = true;
+            has_token = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            has_token = true;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            has_token = true;
+            continue;
+        }
+        if ch.is_whitespace() && !in_single && !in_double {
+            if has_token {
+                args.push(std::mem::take(&mut current));
+                has_token = false;
+            }
+            continue;
+        }
+        current.push(ch);
+        has_token = true;
+    }
+
+    if escaped {
+        current.push('\\');
+        has_token = true;
+    }
+    if has_token {
+        args.push(current);
+    }
+    args
 }
 
 /// Writes the active proxy and UDP telemetry addresses into a well-known temp file
@@ -67,6 +135,7 @@ pub fn sync_runtime_config(proxy_addr: &str, log_addr: Option<&str>) {
     }
 }
 
+#[cfg(windows)]
 pub fn detect_pe_arch(exe_path: &Path) -> Result<PeArch, String> {
     let mut file =
         File::open(exe_path).map_err(|e| format!("无法打开目标程序 {}: {e}", exe_path.display()))?;
@@ -97,6 +166,7 @@ pub fn detect_pe_arch(exe_path: &Path) -> Result<PeArch, String> {
     }
 }
 
+#[cfg(windows)]
 pub fn resolve_resource_file(app_handle: &AppHandle, filename: &str) -> Result<PathBuf, String> {
     if let Ok(resolved) = app_handle
         .path()
@@ -121,12 +191,14 @@ pub fn resolve_resource_file(app_handle: &AppHandle, filename: &str) -> Result<P
     ))
 }
 
+#[cfg(windows)]
 fn to_wide_null(s: &str) -> Vec<u16> {
     let mut wide: Vec<u16> = OsStr::new(s).encode_wide().collect();
     wide.push(0);
     wide
 }
 
+#[cfg(windows)]
 fn build_unicode_env_block(proxy_addr: &str, dll_path: &str) -> Vec<u16> {
     let mut vars: Vec<(String, String)> = env::vars()
         .filter(|(k, _)| {
@@ -147,6 +219,7 @@ fn build_unicode_env_block(proxy_addr: &str, dll_path: &str) -> Vec<u16> {
     block
 }
 
+#[cfg(windows)]
 pub fn launch_with_proxy(
     app_handle: &AppHandle,
     exe_path: &str,
@@ -210,6 +283,86 @@ pub fn launch_with_proxy(
     }
 }
 
+#[cfg(not(windows))]
+pub fn launch_with_proxy(
+    _app_handle: &AppHandle,
+    exe_path: &str,
+    args: &str,
+    working_dir: &str,
+    proxy_addr: &str,
+) -> Result<LaunchResult, String> {
+    let clean_exe = strip_verbatim_prefix(Path::new(exe_path));
+    if !clean_exe.exists() {
+        return Err(format!("可执行文件不存在: {}", clean_exe.display()));
+    }
+    let proxy = proxy_addr.trim();
+    proxy
+        .parse::<SocketAddrV4>()
+        .map_err(|_| format!("无效的代理地址格式 (应为 IPv4:端口): {proxy_addr}"))?;
+
+    let user_args = split_args(args);
+    let is_electron = crate::icon_and_lnk::find_enclosing_app_bundle(&clean_exe)
+        .is_some_and(|bundle| crate::icon_and_lnk::is_electron_or_chromium_bundle(&bundle));
+
+    let mut final_args = Vec::new();
+    if is_electron
+        && !user_args
+            .iter()
+            .any(|a| a.starts_with("--proxy-server"))
+    {
+        final_args.push(format!("--proxy-server=socks5://{proxy}"));
+        final_args.push("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".to_string());
+    }
+    final_args.extend(user_args);
+
+    let clean_cwd = if working_dir.trim().is_empty() {
+        clean_exe
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else {
+        strip_verbatim_prefix(Path::new(working_dir.trim()))
+            .to_string_lossy()
+            .into_owned()
+    };
+
+    let http_proxy = format!("http://{proxy}");
+    let socks_proxy = format!("socks5://{proxy}");
+    let no_proxy = "127.0.0.1,localhost,::1";
+
+    let mut cmd = Command::new(&clean_exe);
+    cmd.args(&final_args)
+        .env("HTTP_PROXY", &http_proxy)
+        .env("HTTPS_PROXY", &http_proxy)
+        .env("ALL_PROXY", &socks_proxy)
+        .env("http_proxy", &http_proxy)
+        .env("https_proxy", &http_proxy)
+        .env("all_proxy", &socks_proxy)
+        .env("NO_PROXY", no_proxy)
+        .env("no_proxy", no_proxy)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    if !clean_cwd.is_empty() && Path::new(&clean_cwd).exists() {
+        cmd.current_dir(&clean_cwd);
+    }
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("启动应用失败 ({}): {e}", clean_exe.display()))?;
+
+    Ok(LaunchResult {
+        pid: child.id(),
+        arch: if is_electron {
+            "macos-electron".to_string()
+        } else {
+            "macos-env".to_string()
+        },
+    })
+}
+
+#[cfg(windows)]
 pub fn launch_and_inject_x64(
     exe_path: &str,
     args: &str,
@@ -329,6 +482,7 @@ pub fn launch_and_inject_x64(
     }
 }
 
+#[cfg(windows)]
 fn launch_and_inject_x86(
     helper_path: &Path,
     exe_path: &str,
@@ -378,6 +532,7 @@ fn launch_and_inject_x86(
         .map_err(|e| format!("解析 32 位进程 PID 失败 ({stdout}): {e}"))
 }
 
+#[cfg(windows)]
 pub fn attach_existing_process(
     app_handle: &AppHandle,
     pid: u32,
@@ -404,6 +559,7 @@ pub fn attach_existing_process(
     }
 }
 
+#[cfg(windows)]
 pub fn attach_x64_pid(pid: u32, dll_path: &str) -> Result<(), String> {
     let dll_wide = to_wide_null(dll_path);
     let byte_len = dll_wide.len() * size_of::<u16>();
@@ -487,6 +643,7 @@ pub fn attach_x64_pid(pid: u32, dll_path: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(windows)]
 fn attach_x86_pid(helper_path: &Path, pid: u32, dll_path: &str) -> Result<(), String> {
     let output = Command::new(helper_path)
         .arg("--attach")
@@ -543,6 +700,25 @@ pub fn test_socks5_proxy(proxy_addr: &str) -> Result<u64, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn split_args_handles_quotes_and_escapes() {
+        assert_eq!(
+            split_args(r#"--proxy-server="socks5://127.0.0.1:7897" --user-data-dir='/tmp/my app' --flag\ value"#),
+            vec![
+                "--proxy-server=socks5://127.0.0.1:7897",
+                "--user-data-dir=/tmp/my app",
+                "--flag value",
+            ]
+        );
+        assert_eq!(split_args("   "), Vec::<String>::new());
+        assert_eq!(split_args(r#"--empty="""#), vec!["--empty="]);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod win_tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;

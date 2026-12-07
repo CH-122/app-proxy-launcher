@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "resources": [
+      "resources/hook_x64.dll",
+      "resources/hook_x86.dll",
+      "resources/inject_helper_x86.exe"
+    ]
+  }
+}
