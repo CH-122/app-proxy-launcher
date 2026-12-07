@@ -1,6 +1,6 @@
 [package]
 name = "app-proxy-launcher"
-version = "0.1.0"
+version = "0.3.0"
 description = "Lightweight Windows application proxy launcher powered by Tauri v2 and user-mode Winsock hook injection"
 authors = ["AppProxy"]
 edition = "2021"
