@@ -10,20 +10,22 @@ use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::os::windows::ffi::OsStringExt;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use windows_sys::core::{GUID, PCSTR, PCWSTR, PSTR, PWSTR};
 use windows_sys::Win32::Foundation::{
     CloseHandle, DuplicateHandle, GetLastError, SetLastError, BOOL, DUPLICATE_SAME_ACCESS, FALSE,
     HANDLE, HINSTANCE, INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Networking::WinSock::{
-    closesocket, connect, freeaddrinfo, getaddrinfo, getsockopt, ioctlsocket, select,
-    FreeAddrInfoExW, FreeAddrInfoW, GetAddrInfoExW, GetAddrInfoW, WSAConnect, WSAGetLastError,
-    WSAGetOverlappedResult, WSAIoctl, WSASetLastError, ADDRINFOA, ADDRINFOEXW, ADDRINFOW, AF_INET,
-    AF_INET6, AF_UNSPEC, FD_SET, IN6_ADDR, IN_ADDR, IN_ADDR_0, IPPROTO_TCP, IPPROTO_UDP,
-    LPLOOKUPSERVICE_COMPLETION_ROUTINE, LPWSAOVERLAPPED_COMPLETION_ROUTINE, QOS,
-    SIO_GET_EXTENSION_FUNCTION_POINTER, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKET,
-    SOCKET_ERROR, SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, SO_ERROR, SO_TYPE, TIMEVAL, WSABUF,
-    WSAECONNREFUSED, WSAEWOULDBLOCK, WSAHOST_NOT_FOUND, WSA_IO_PENDING, WSA_NOT_ENOUGH_MEMORY,
+    closesocket, connect, freeaddrinfo, getaddrinfo, getsockopt, ioctlsocket, select, socket,
+    FreeAddrInfoExW, FreeAddrInfoW, GetAddrInfoExW, GetAddrInfoW, WSACleanup, WSAConnect,
+    WSAGetLastError, WSAGetOverlappedResult, WSAIoctl, WSASetLastError, WSAStartup, ADDRINFOA,
+    ADDRINFOEXW, ADDRINFOW, AF_INET, AF_INET6, AF_UNSPEC, FD_SET, IN6_ADDR, IN_ADDR, IN_ADDR_0,
+    INVALID_SOCKET, IPPROTO_TCP, IPPROTO_UDP, LPLOOKUPSERVICE_COMPLETION_ROUTINE,
+    LPWSAOVERLAPPED_COMPLETION_ROUTINE, QOS, SIO_GET_EXTENSION_FUNCTION_POINTER, SOCKADDR,
+    SOCKADDR_IN, SOCKADDR_IN6, SOCKET, SOCKET_ERROR, SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET,
+    SO_ERROR, SO_TYPE, TIMEVAL, WSABUF, WSADATA, WSAECONNREFUSED, WSAEWOULDBLOCK,
+    WSAHOST_NOT_FOUND, WSA_IO_PENDING, WSA_NOT_ENOUGH_MEMORY,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::Environment::{GetEnvironmentVariableW, SetEnvironmentVariableW};
@@ -38,9 +40,9 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::SystemServices::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH};
 use windows_sys::Win32::System::Threading::{
-    CreateProcessA, CreateProcessAsUserW, CreateProcessW, CreateRemoteThread, GetCurrentProcess,
-    IsWow64Process, ResumeThread, SetEvent, WaitForSingleObject, CREATE_SUSPENDED,
-    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOA, STARTUPINFOW,
+    CreateProcessA, CreateProcessAsUserW, CreateProcessW, CreateRemoteThread, CreateThread,
+    GetCurrentProcess, IsWow64Process, ResumeThread, SetEvent, WaitForSingleObject,
+    CREATE_SUSPENDED, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOA, STARTUPINFOW,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 
@@ -57,6 +59,8 @@ const WSAID_CONNECTEX: GUID = GUID {
 
 static OUR_HMODULE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_CONNECT_EX: AtomicUsize = AtomicUsize::new(0);
+static HOOK_CONNECT_EX: OnceCell<GenericDetour<FnConnectEx>> = OnceCell::new();
+static CONNECT_EX_INIT_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 static NONBLOCKING_SOCKETS: Lazy<DashSet<usize>> = Lazy::new(DashSet::new);
 static FAKE_ADDRINFO_W_PTRS: Lazy<DashSet<usize>> = Lazy::new(DashSet::new);
 static FAKE_ADDRINFO_A_PTRS: Lazy<DashSet<usize>> = Lazy::new(DashSet::new);
@@ -611,6 +615,111 @@ fn guids_equal(a: &GUID, b: &GUID) -> bool {
     a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
 }
 
+unsafe fn install_connect_ex_detour(target_addr: usize) -> bool {
+    let Ok(_guard) = CONNECT_EX_INIT_LOCK.lock() else {
+        return HOOK_CONNECT_EX.get().is_some();
+    };
+    if HOOK_CONNECT_EX.get().is_some() {
+        return true;
+    }
+    let detour_addr = detour_connect_ex as *const () as usize;
+    if target_addr == 0 || target_addr == detour_addr {
+        return false;
+    }
+    let target_fn: FnConnectEx = transmute(target_addr);
+    match GenericDetour::new(target_fn, detour_connect_ex) {
+        Ok(d) => {
+            if d.enable().is_ok() {
+                let _ = HOOK_CONNECT_EX.set(d);
+                true
+            } else {
+                false
+            }
+        }
+        Err(_) => false,
+    }
+}
+
+unsafe fn call_orig_connect_ex(
+    s: SOCKET,
+    name: *const SOCKADDR,
+    namelen: i32,
+    lp_send_buffer: *const core::ffi::c_void,
+    dw_send_data_length: u32,
+    lpdw_bytes_sent: *mut u32,
+    lp_overlapped: *mut OVERLAPPED,
+) -> BOOL {
+    if let Some(hook) = HOOK_CONNECT_EX.get() {
+        return hook.call(
+            s,
+            name,
+            namelen,
+            lp_send_buffer,
+            dw_send_data_length,
+            lpdw_bytes_sent,
+            lp_overlapped,
+        );
+    }
+    let orig_addr = ORIG_CONNECT_EX.load(Ordering::Acquire);
+    if orig_addr != 0 {
+        let orig_fn: FnConnectEx = transmute(orig_addr);
+        return orig_fn(
+            s,
+            name,
+            namelen,
+            lp_send_buffer,
+            dw_send_data_length,
+            lpdw_bytes_sent,
+            lp_overlapped,
+        );
+    }
+    WSASetLastError(WSAECONNREFUSED);
+    FALSE
+}
+
+unsafe extern "system" fn deferred_hook_connect_ex(_: *mut core::ffi::c_void) -> u32 {
+    if HOOK_CONNECT_EX.get().is_some() {
+        return 0;
+    }
+    let mut wsa: WSADATA = zeroed();
+    if WSAStartup(0x0202, &mut wsa) != 0 {
+        return 0;
+    }
+    let s = socket(AF_INET as i32, SOCK_STREAM, IPPROTO_TCP);
+    if s != INVALID_SOCKET {
+        let mut connect_ex_ptr: usize = 0;
+        let mut bytes_ret: u32 = 0;
+        let guid = WSAID_CONNECTEX;
+        let rc = if let Some(wsa_ioctl_hook) = HOOK_WSA_IOCTL.get() {
+            wsa_ioctl_hook.call(
+                s,
+                SIO_GET_EXTENSION_FUNCTION_POINTER,
+                &guid as *const GUID as *const core::ffi::c_void,
+                size_of::<GUID>() as u32,
+                &mut connect_ex_ptr as *mut usize as *mut core::ffi::c_void,
+                size_of::<usize>() as u32,
+                &mut bytes_ret,
+                null_mut(),
+                None,
+            )
+        } else {
+            SOCKET_ERROR
+        };
+        if let Some(close_hook) = HOOK_CLOSESOCKET.get() {
+            let _ = close_hook.call(s);
+        } else {
+            let _ = closesocket(s);
+        }
+        let _ = WSACleanup();
+        if rc == 0 && connect_ex_ptr != 0 {
+            let _ = install_connect_ex_detour(connect_ex_ptr);
+        }
+    } else {
+        let _ = WSACleanup();
+    }
+    0
+}
+
 unsafe extern "system" fn detour_wsa_ioctl(
     s: SOCKET,
     dw_io_control_code: u32,
@@ -647,8 +756,10 @@ unsafe extern "system" fn detour_wsa_ioctl(
             let orig_ptr = *out_ptr;
             let detour_addr = detour_connect_ex as *const () as usize;
             if orig_ptr != 0 && orig_ptr != detour_addr {
-                ORIG_CONNECT_EX.store(orig_ptr, Ordering::Release);
-                *out_ptr = detour_addr;
+                if !install_connect_ex_detour(orig_ptr) {
+                    ORIG_CONNECT_EX.store(orig_ptr, Ordering::Release);
+                    *out_ptr = detour_addr;
+                }
             }
         }
     }
@@ -665,15 +776,8 @@ unsafe extern "system" fn detour_connect_ex(
     lpdw_bytes_sent: *mut u32,
     lp_overlapped: *mut OVERLAPPED,
 ) -> BOOL {
-    let orig_addr = ORIG_CONNECT_EX.load(Ordering::Acquire);
-    if orig_addr == 0 {
-        WSASetLastError(WSAECONNREFUSED);
-        return FALSE;
-    }
-    let orig_connect_ex: FnConnectEx = transmute(orig_addr);
-
     if lp_overlapped.is_null() || !is_tcp_stream_socket(s) {
-        return orig_connect_ex(
+        return call_orig_connect_ex(
             s,
             name,
             namelen,
@@ -685,7 +789,7 @@ unsafe extern "system" fn detour_connect_ex(
     }
 
     let Some(target) = extract_target_addr(name, namelen) else {
-        return orig_connect_ex(
+        return call_orig_connect_ex(
             s,
             name,
             namelen,
@@ -707,7 +811,7 @@ unsafe extern "system" fn detour_connect_ex(
         temp_ov.hEvent = evt.ov_event();
 
         let (proxy_sa, proxy_sa_len) = build_proxy_sockaddr(is_v6_mapped);
-        let ok = orig_connect_ex(
+        let ok = call_orig_connect_ex(
             s,
             &proxy_sa as *const ProxySockAddr as *const SOCKADDR,
             proxy_sa_len,
@@ -1466,6 +1570,7 @@ unsafe fn disable_one<T: Function>(cell: &OnceCell<GenericDetour<T>>) {
 }
 
 unsafe fn remove_hooks() {
+    disable_one(&HOOK_CONNECT_EX);
     disable_one(&HOOK_CREATE_PROCESS_AS_USER_W);
     disable_one(&HOOK_CREATE_PROCESS_A);
     disable_one(&HOOK_CREATE_PROCESS_W);
@@ -1500,6 +1605,20 @@ pub unsafe extern "system" fn DllMain(
             if install_hooks().is_err() {
                 remove_hooks();
                 return FALSE;
+            }
+            let mswsock_name: Vec<u16> = "mswsock.dll\0".encode_utf16().collect();
+            if !GetModuleHandleW(mswsock_name.as_ptr()).is_null() {
+                let h = CreateThread(
+                    null(),
+                    0,
+                    Some(deferred_hook_connect_ex),
+                    null(),
+                    0,
+                    null_mut(),
+                );
+                if !h.is_null() {
+                    CloseHandle(h);
+                }
             }
             TRUE
         }

@@ -751,4 +751,93 @@ mod tests {
         let _ = std::fs::remove_file(&out_file);
         assert!(pid > 0);
     }
+
+    #[test]
+    fn e2e_late_attach_dotnet_connectex_uses_fake_ip_and_socks5_domain_mode() {
+        let dll = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("hook_x64.dll");
+        let pwsh_exe = env::var_os("PATH")
+            .and_then(|paths| {
+                env::split_paths(&paths)
+                    .map(|dir| dir.join("pwsh.exe"))
+                    .find(|p| p.exists())
+            })
+            .or_else(|| {
+                [
+                    r"E:\Apps\PowerShell\7\7\pwsh.exe",
+                    r"C:\Program Files\PowerShell\7\pwsh.exe",
+                ]
+                .into_iter()
+                .map(PathBuf::from)
+                .find(|p| p.exists())
+            })
+            .expect("pwsh.exe should be available for late-attach ConnectEx E2E test");
+        if !dll.exists() {
+            return;
+        }
+
+        // Local HTTP server for the pre-injection ConnectEx call so .NET loads mswsock.dll
+        // and caches the ConnectEx function pointer before hook_x64.dll is attached.
+        let pre_listener = TcpListener::bind("127.0.0.1:0").expect("bind pre-attach listener");
+        let pre_port = pre_listener.local_addr().unwrap().port();
+        let pre_handle = thread::spawn(move || {
+            if let Ok((mut s, _)) = pre_listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+            }
+        });
+
+        let (proxy_addr, server_handle) = spawn_mock_socks5_http_server(
+            "appproxy-lateattach-e2e.invalid",
+            "/late",
+            "APPPROXY_LATEATTACH_OK",
+        );
+
+        let nonce = std::process::id();
+        let ready_file = std::env::temp_dir().join(format!("appproxy_late_ready_{nonce}.txt"));
+        let go_file = std::env::temp_dir().join(format!("appproxy_late_go_{nonce}.txt"));
+        let out_file = std::env::temp_dir().join(format!("appproxy_late_out_{nonce}.txt"));
+        let _ = std::fs::remove_file(&ready_file);
+        let _ = std::fs::remove_file(&go_file);
+        let _ = std::fs::remove_file(&out_file);
+
+        let ps_script = format!(
+            "$h=[System.Net.Http.SocketsHttpHandler]::new();$h.UseProxy=$false;$c=[System.Net.Http.HttpClient]::new($h);$null=$c.GetStringAsync('http://127.0.0.1:{pre_port}/').GetAwaiter().GetResult();[IO.File]::WriteAllText('{}','READY');while(-not (Test-Path '{}')){{Start-Sleep -Milliseconds 25}};$b=$c.GetStringAsync('http://appproxy-lateattach-e2e.invalid:8080/late').GetAwaiter().GetResult();[IO.File]::WriteAllText('{}',$b)",
+            ready_file.display(),
+            go_file.display(),
+            out_file.display()
+        );
+
+        let mut child = Command::new(&pwsh_exe)
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+            .env("MY_PROXY_ADDR", &proxy_addr)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn pwsh.exe without proxy DLL");
+
+        let ready = wait_for_file_content(&ready_file, "READY", 100);
+        if ready != "READY" {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("pwsh did not complete pre-attach ConnectEx call in time");
+        }
+        pre_handle.join().expect("pre-attach server thread");
+
+        attach_x64_pid(child.id(), &strip_verbatim_prefix(&dll).to_string_lossy())
+            .expect("late-attach hook_x64.dll");
+        thread::sleep(Duration::from_millis(250));
+        std::fs::write(&go_file, "GO").expect("write go file");
+
+        let content = wait_for_file_content(&out_file, "APPPROXY_LATEATTACH_OK", 100);
+        let _ = child.wait();
+        server_handle.join().expect("mock socks5 server thread");
+        let _ = std::fs::remove_file(&ready_file);
+        let _ = std::fs::remove_file(&go_file);
+        let _ = std::fs::remove_file(&out_file);
+        assert_eq!(content, "APPPROXY_LATEATTACH_OK");
+    }
 }

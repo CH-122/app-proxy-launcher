@@ -56,6 +56,19 @@ impl ProcessMonitor {
             .any(|entry| entry.root_pid == pid || entry.known_pids.contains(&pid))
     }
 
+    pub fn tracked_seed_pids(&self) -> HashMap<String, Vec<u32>> {
+        self.tracked
+            .iter()
+            .map(|(app_id, entry)| {
+                let mut pids: Vec<u32> = entry.known_pids.iter().copied().collect();
+                if !pids.contains(&entry.root_pid) {
+                    pids.push(entry.root_pid);
+                }
+                (app_id.clone(), pids)
+            })
+            .collect()
+    }
+
     pub fn poll_statuses(&mut self) -> HashMap<String, ProcessStatus> {
         if self.tracked.is_empty() {
             return HashMap::new();

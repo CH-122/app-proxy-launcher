@@ -587,6 +587,7 @@ onUnmounted(() => {
 
           <div class="app-actions">
             <button
+              v-if="!statuses[app.id]?.running"
               class="btn btn-launch"
               :disabled="Boolean(launchingIds[app.id])"
               @click="launchApp(app)"
