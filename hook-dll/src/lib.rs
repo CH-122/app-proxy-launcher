@@ -1285,18 +1285,67 @@ unsafe fn inject_same_arch_child(process_handle: HANDLE) {
     VirtualFreeEx(process_handle, remote_mem, 0, MEM_RELEASE);
 }
 
+fn extract_exe_basename_lower(app_name: Option<&str>, cmdline: &str) -> Option<String> {
+    let raw = if let Some(app) = app_name.map(str::trim).filter(|s| !s.is_empty()) {
+        app
+    } else {
+        let trimmed = cmdline.trim_start();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(rest) = trimmed.strip_prefix('"') {
+            match rest.find('"') {
+                Some(end) => &rest[..end],
+                None => rest,
+            }
+        } else {
+            trimmed.split_whitespace().next().unwrap_or("")
+        }
+    };
+    let clean = raw.trim_matches('"').trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let base = clean.rsplit(['\\', '/']).next().unwrap_or(clean);
+    if base.is_empty() {
+        None
+    } else {
+        Some(base.to_ascii_lowercase())
+    }
+}
+
+fn should_skip_child_exe_name(exe_name_lower: &str) -> bool {
+    matches!(
+        exe_name_lower,
+        "conhost.exe"
+            | "openconsole.exe"
+            | "werfault.exe"
+            | "wermgr.exe"
+            | "dllhost.exe"
+            | "svchost.exe"
+            | "consent.exe"
+    )
+}
+
 /// Skips non-network Chromium/Electron sandboxed helper processes (GPU, renderer,
-/// crashpad, audio, storage) whose strict mitigation/sandbox initialization can
-/// crash if injected via `CreateRemoteThread`, while still injecting `NetworkService`
-/// and normal child processes.
-fn should_skip_child_cmdline(cmdline: &str) -> bool {
+/// crashpad, audio, storage) and Windows OS plumbing executables (e.g. conhost,
+/// openconsole) whose strict mitigation/sandbox initialization can fail or hang
+/// if injected via `CreateRemoteThread`, while still injecting `NetworkService`,
+/// `wavesrv`, terminal shells (`pwsh`, `bash`), and normal child processes.
+fn should_skip_child_process(app_name: Option<&str>, cmdline: &str) -> bool {
+    if let Some(exe_name) = extract_exe_basename_lower(app_name, cmdline) {
+        if should_skip_child_exe_name(&exe_name) {
+            return true;
+        }
+    }
     let lower = cmdline.to_ascii_lowercase();
-    const SKIP_FLAGS: [&str; 12] = [
+    const SKIP_FLAGS: [&str; 13] = [
         "--type=gpu-process",
         "--type=renderer",
         "--type=crashpad-handler",
         "--type=ppapi",
         "--type=zygote",
+        "--type=broker",
         "--type=audio",
         "--utility-sub-type=audio.",
         "--utility-sub-type=storage.",
@@ -1378,8 +1427,9 @@ unsafe extern "system" fn detour_create_process_w(
     lp_startup_info: *const STARTUPINFOW,
     lp_process_information: *mut PROCESS_INFORMATION,
 ) -> BOOL {
+    let app_name = pcwstr_to_string(lp_application_name);
     let cmdline = pcwstr_to_string(lp_command_line as PCWSTR).unwrap_or_default();
-    if should_skip_child_cmdline(&cmdline) {
+    if should_skip_child_process(app_name.as_deref(), &cmdline) {
         return HOOK_CREATE_PROCESS_W.get().unwrap().call(
             lp_application_name,
             lp_command_line,
@@ -1427,8 +1477,9 @@ unsafe extern "system" fn detour_create_process_a(
     lp_startup_info: *const STARTUPINFOA,
     lp_process_information: *mut PROCESS_INFORMATION,
 ) -> BOOL {
+    let app_name = pcstr_to_string(lp_application_name);
     let cmdline = pcstr_to_string(lp_command_line as PCSTR).unwrap_or_default();
-    if should_skip_child_cmdline(&cmdline) {
+    if should_skip_child_process(app_name.as_deref(), &cmdline) {
         return HOOK_CREATE_PROCESS_A.get().unwrap().call(
             lp_application_name,
             lp_command_line,
@@ -1477,8 +1528,9 @@ unsafe extern "system" fn detour_create_process_as_user_w(
     lp_startup_info: *const STARTUPINFOW,
     lp_process_information: *mut PROCESS_INFORMATION,
 ) -> BOOL {
+    let app_name = pcwstr_to_string(lp_application_name);
     let cmdline = pcwstr_to_string(lp_command_line as PCWSTR).unwrap_or_default();
-    if should_skip_child_cmdline(&cmdline) {
+    if should_skip_child_process(app_name.as_deref(), &cmdline) {
         return HOOK_CREATE_PROCESS_AS_USER_W.get().unwrap().call(
             h_token,
             lp_application_name,
@@ -1632,25 +1684,65 @@ pub unsafe extern "system" fn DllMain(
 
 #[cfg(test)]
 mod tests {
-    use super::should_skip_child_cmdline;
+    use super::should_skip_child_process;
 
     #[test]
     fn skips_chromium_sandbox_ui_helpers_but_keeps_network_service() {
-        assert!(should_skip_child_cmdline(
+        assert!(should_skip_child_process(
+            None,
             r#""C:\App\Antigravity.exe" --type=gpu-process --gpu-preferences=..."#
         ));
-        assert!(should_skip_child_cmdline(
+        assert!(should_skip_child_process(
+            None,
             r#""C:\App\Antigravity.exe" --type=renderer --user-data-dir=..."#
         ));
-        assert!(should_skip_child_cmdline(
+        assert!(should_skip_child_process(
+            None,
             r#""C:\App\Antigravity.exe" --type=crashpad-handler /prefetch:7"#
         ));
-        assert!(should_skip_child_cmdline(
+        assert!(should_skip_child_process(
+            None,
+            r#""C:\App\Antigravity.exe" --type=broker --user-data-dir=..."#
+        ));
+        assert!(should_skip_child_process(
+            None,
             r#""C:\App\Antigravity.exe" --type=utility --utility-sub-type=audio.mojom.AudioService"#
         ));
-        assert!(!should_skip_child_cmdline(
+        assert!(!should_skip_child_process(
+            None,
             r#""C:\App\Antigravity.exe" --type=utility --utility-sub-type=network.mojom.NetworkService"#
         ));
-        assert!(!should_skip_child_cmdline(r#""C:\Windows\System32\curl.exe" https://example.com"#));
+        assert!(!should_skip_child_process(
+            None,
+            r#""C:\Windows\System32\curl.exe" https://example.com"#
+        ));
+    }
+
+    #[test]
+    fn skips_os_plumbing_executables_and_keeps_wave_and_terminals() {
+        assert!(should_skip_child_process(
+            Some(r"C:\Windows\System32\conhost.exe"),
+            r"\\?\C:\Windows\system32\conhost.exe 0x4"
+        ));
+        assert!(should_skip_child_process(
+            None,
+            r#""C:\Windows\System32\conhost.exe" --headless"#
+        ));
+        assert!(should_skip_child_process(
+            None,
+            r"C:/Program Files/WindowsApps/OpenConsole.exe --headless"
+        ));
+        assert!(!should_skip_child_process(
+            Some(r"C:\Users\Administrator\AppData\Local\Programs\waveterm\resources\app.asar.unpacked\dist\bin\wavesrv.x64.exe"),
+            r#""C:\Users\Administrator\AppData\Local\Programs\waveterm\resources\app.asar.unpacked\dist\bin\wavesrv.x64.exe" --port 8090"#
+        ));
+        assert!(!should_skip_child_process(
+            None,
+            r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo"#
+        ));
+        assert!(!should_skip_child_process(
+            None,
+            r#""C:\Program Files\Git\bin\bash.exe" --login -i"#
+        ));
     }
 }

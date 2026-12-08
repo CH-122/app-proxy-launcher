@@ -373,34 +373,77 @@ mod win_impl {
                     match check_hook_dll_loaded(cand.pid) {
                         ModuleCheck::Loaded => {
                             if let Ok(mut mon) = monitor.lock() {
-                                mon.register_attached(cand.app_id.clone(), cand.pid);
+                                mon.register_attached_with_meta(
+                                    cand.app_id.clone(),
+                                    cand.pid,
+                                    cand.app_exe_path.clone(),
+                                    proxy_addr.clone(),
+                                    "attached".to_string(),
+                                );
                             }
                             handled_pids.insert(cand.pid);
+                            crate::rebuild_tray_menu(&app_handle);
+                            crate::emit_apps_updated(&app_handle);
                             continue;
                         }
                         ModuleCheck::AccessDenied => {
+                            logs.push(
+                                "warn",
+                                "watcher",
+                                format!(
+                                    "自动接管 {} (PID {}) 失败: 权限不足 (ERROR_ACCESS_DENIED)，目标程序可能以管理员身份运行，请以管理员身份运行 AppProxy Launcher",
+                                    cand.app_name, cand.pid
+                                ),
+                            );
                             handled_pids.insert(cand.pid);
                             continue;
                         }
-                        ModuleCheck::Retryable | ModuleCheck::NotLoaded => {}
+                        ModuleCheck::Retryable => {
+                            let retries = module_retry_counts.entry(cand.pid).or_insert(0);
+                            *retries += 1;
+                            if *retries >= MAX_MODULE_CHECK_RETRIES {
+                                handled_pids.insert(cand.pid);
+                            }
+                            continue;
+                        }
+                        ModuleCheck::NotLoaded => {}
                     }
 
                     handled_pids.insert(cand.pid);
 
                     match attach_existing_process(&app_handle, cand.pid, &cand.app_exe_path) {
                         Ok(arch) => {
-                            if let Ok(mut mon) = monitor.lock() {
-                                mon.register_attached(cand.app_id.clone(), cand.pid);
+                            if matches!(check_hook_dll_loaded(cand.pid), ModuleCheck::NotLoaded) {
+                                logs.push(
+                                    "warn",
+                                    "watcher",
+                                    format!(
+                                        "自动接管 {} (PID {}) 后未检测到 hook DLL 加载，目标进程可能启用了注入保护",
+                                        cand.app_name, cand.pid
+                                    ),
+                                );
+                            } else {
+                                if let Ok(mut mon) = monitor.lock() {
+                                    mon.register_attached_with_meta(
+                                        cand.app_id.clone(),
+                                        cand.pid,
+                                        cand.app_exe_path.clone(),
+                                        proxy_addr.clone(),
+                                        arch.clone(),
+                                    );
+                                }
+                                newly_attached_roots.insert(cand.pid);
+                                logs.push(
+                                    "info",
+                                    "watcher",
+                                    format!(
+                                        "自动接管外部启动的 {} (PID {} · {}) -> {}",
+                                        cand.app_name, cand.pid, arch, proxy_addr
+                                    ),
+                                );
+                                crate::rebuild_tray_menu(&app_handle);
+                                crate::emit_apps_updated(&app_handle);
                             }
-                            newly_attached_roots.insert(cand.pid);
-                            logs.push(
-                                "info",
-                                "watcher",
-                                format!(
-                                    "自动接管外部启动的 {} (PID {} · {}) -> {}",
-                                    cand.app_name, cand.pid, arch, proxy_addr
-                                ),
-                            );
                         }
                         Err(err) => {
                             logs.push(
@@ -492,6 +535,14 @@ mod win_impl {
                                 continue;
                             }
                             ModuleCheck::AccessDenied => {
+                                logs.push(
+                                    "warn",
+                                    "watcher",
+                                    format!(
+                                        "补注入子进程 {} [{}] (PID {}) 失败: 权限不足 (ERROR_ACCESS_DENIED)",
+                                        app_name, entry.exe_name_lower, desc_pid
+                                    ),
+                                );
                                 handled_pids.insert(desc_pid);
                                 continue;
                             }
@@ -527,17 +578,35 @@ mod win_impl {
 
                         match attach_existing_process(&app_handle, desc_pid, &desc_exe_str) {
                             Ok(arch) => {
-                                if let Ok(mut mon) = monitor.lock() {
-                                    mon.register_attached(app_id.clone(), desc_pid);
+                                if matches!(check_hook_dll_loaded(desc_pid), ModuleCheck::NotLoaded)
+                                {
+                                    logs.push(
+                                        "warn",
+                                        "watcher",
+                                        format!(
+                                            "补注入子进程 {} [{}] (PID {}) 后未检测到 hook DLL 加载，目标进程可能启用了注入保护",
+                                            app_name, proc_label, desc_pid
+                                        ),
+                                    );
+                                } else {
+                                    if let Ok(mut mon) = monitor.lock() {
+                                        mon.register_attached_with_meta(
+                                            app_id.clone(),
+                                            desc_pid,
+                                            desc_exe_str.clone(),
+                                            proxy_addr.clone(),
+                                            arch.clone(),
+                                        );
+                                    }
+                                    logs.push(
+                                        "info",
+                                        "watcher",
+                                        format!(
+                                            "补注入子进程 {} [{}] (PID {} · {}) -> {}",
+                                            app_name, proc_label, desc_pid, arch, proxy_addr
+                                        ),
+                                    );
                                 }
-                                logs.push(
-                                    "info",
-                                    "watcher",
-                                    format!(
-                                        "补注入子进程 {} [{}] (PID {} · {}) -> {}",
-                                        app_name, proc_label, desc_pid, arch, proxy_addr
-                                    ),
-                                );
                             }
                             Err(err) => {
                                 logs.push(

@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use sysinfo::{
     Pid, Process, ProcessRefreshKind, ProcessesToUpdate, ProcessStatus as SysProcessStatus,
-    System,
+    System, UpdateKind,
 };
 #[cfg(not(windows))]
-use sysinfo::{Signal, UpdateKind};
+use sysinfo::Signal;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,10 +48,55 @@ struct TrackedApp {
     root_pid: u32,
     #[cfg_attr(windows, allow(dead_code))]
     root_start_time: u64,
-    known_pids: HashSet<u32>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    exe_path: String,
+    known_pids: HashMap<u32, u64>,
     proxy_addr: String,
     #[cfg_attr(windows, allow(dead_code))]
     arch: String,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_windows_plumbing_exe(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "conhost.exe"
+            | "openconsole.exe"
+            | "werfault.exe"
+            | "wermgr.exe"
+            | "dllhost.exe"
+            | "svchost.exe"
+            | "consent.exe"
+    )
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn normalize_windows_exe_key(path: &str) -> String {
+    strip_verbatim_prefix(path)
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn pid_start_time_matches(recorded: u64, actual: u64) -> bool {
+    if recorded == 0 || actual == 0 {
+        return true;
+    }
+    recorded.abs_diff(actual) <= 1
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_windows_app_alive(
+    target_exe_key: &str,
+    verified_root_alive: bool,
+    main_exe_alive: bool,
+    any_alive: bool,
+) -> bool {
+    if !target_exe_key.is_empty() {
+        verified_root_alive || main_exe_alive
+    } else {
+        any_alive
+    }
 }
 
 pub struct ProcessMonitor {
@@ -355,22 +400,33 @@ impl ProcessMonitor {
 
     pub fn register_launch(&mut self, app_id: String, root_pid: u32) {
         let pid_obj = Pid::from_u32(root_pid);
-        self.system
-            .refresh_processes_specifics(ProcessesToUpdate::Some(&[pid_obj]), false, ProcessRefreshKind::nothing());
-        let start_time = self
+        self.system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid_obj]),
+            false,
+            ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+        );
+        let (start_time, exe_path) = self
             .system
             .process(pid_obj)
-            .map(|p| p.start_time())
-            .unwrap_or(0);
+            .map(|p| {
+                (
+                    p.start_time(),
+                    p.exe()
+                        .map(|e| strip_verbatim_prefix(&e.to_string_lossy()))
+                        .unwrap_or_default(),
+                )
+            })
+            .unwrap_or((0, String::new()));
 
-        let mut known_pids = HashSet::new();
-        known_pids.insert(root_pid);
+        let mut known_pids = HashMap::new();
+        known_pids.insert(root_pid, start_time);
         self.external_unproxied.remove(&app_id);
         self.tracked.insert(
             app_id,
             TrackedApp {
                 root_pid,
                 root_start_time: start_time,
+                exe_path,
                 known_pids,
                 proxy_addr: String::new(),
                 arch: String::new(),
@@ -398,21 +454,23 @@ impl ProcessMonitor {
             .map(|p| p.start_time())
             .unwrap_or(0);
 
-        let mut known_pids = HashSet::new();
-        known_pids.insert(root_pid);
+        let clean_exe_path = strip_verbatim_prefix(&exe_path);
+        let mut known_pids = HashMap::new();
+        known_pids.insert(root_pid, start_time);
         self.external_unproxied.remove(&app_id);
         self.tracked.insert(
             app_id.clone(),
             TrackedApp {
                 root_pid,
                 root_start_time: start_time,
+                exe_path: clean_exe_path.clone(),
                 known_pids,
                 proxy_addr: proxy_addr.clone(),
                 arch: arch.clone(),
             },
         );
 
-        let bundle_path = find_enclosing_app_bundle(Path::new(&exe_path))
+        let bundle_path = find_enclosing_app_bundle(Path::new(&clean_exe_path))
             .map(|b| strip_verbatim_prefix(&b.to_string_lossy()));
 
         self.persisted_sessions.insert(
@@ -424,7 +482,7 @@ impl ProcessMonitor {
                     pid: root_pid,
                     start_time,
                 }],
-                exe_path,
+                exe_path: clean_exe_path,
                 bundle_path,
                 start_time,
                 proxy_addr: proxy_addr.clone(),
@@ -446,19 +504,106 @@ impl ProcessMonitor {
     }
 
     #[allow(dead_code)]
-    pub fn register_attached(&mut self, app_id: String, pid: u32) {
-        if let Some(existing) = self.tracked.get_mut(&app_id) {
-            existing.known_pids.insert(pid);
+    pub fn register_attached_with_meta(
+        &mut self,
+        app_id: String,
+        pid: u32,
+        exe_path: String,
+        proxy_addr: String,
+        arch: String,
+    ) {
+        let pid_obj = Pid::from_u32(pid);
+        self.system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid_obj]),
+            false,
+            ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+        );
+        let (start_time, queried_exe) = self
+            .system
+            .process(pid_obj)
+            .map(|p| {
+                (
+                    p.start_time(),
+                    p.exe()
+                        .map(|e| strip_verbatim_prefix(&e.to_string_lossy()))
+                        .unwrap_or_default(),
+                )
+            })
+            .unwrap_or((0, String::new()));
+
+        let effective_exe = if !exe_path.trim().is_empty() {
+            strip_verbatim_prefix(exe_path.trim())
         } else {
-            self.register_launch(app_id, pid);
+            queried_exe
+        };
+
+        if let Some(existing) = self.tracked.get_mut(&app_id) {
+            existing.known_pids.insert(pid, start_time);
+            if existing.exe_path.is_empty() && !effective_exe.is_empty() {
+                existing.exe_path = effective_exe;
+            }
+            if existing.proxy_addr.is_empty() && !proxy_addr.trim().is_empty() {
+                existing.proxy_addr = proxy_addr.trim().to_string();
+            }
+            if existing.arch.is_empty() && !arch.trim().is_empty() {
+                existing.arch = arch.trim().to_string();
+            }
+            if existing.root_pid == 0 || !existing.known_pids.contains_key(&existing.root_pid) {
+                existing.root_pid = pid;
+                existing.root_start_time = start_time;
+            }
+        } else {
+            let mut known_pids = HashMap::new();
+            known_pids.insert(pid, start_time);
+            self.external_unproxied.remove(&app_id);
+            self.tracked.insert(
+                app_id.clone(),
+                TrackedApp {
+                    root_pid: pid,
+                    root_start_time: start_time,
+                    exe_path: effective_exe,
+                    known_pids,
+                    proxy_addr: proxy_addr.trim().to_string(),
+                    arch: arch.trim().to_string(),
+                },
+            );
         }
+
+        if let Some(entry) = self.tracked.get(&app_id) {
+            let active_proxy_addr = if entry.proxy_addr.is_empty() {
+                None
+            } else {
+                Some(entry.proxy_addr.clone())
+            };
+            self.last_statuses.insert(
+                app_id,
+                ProcessStatus {
+                    running: true,
+                    process_count: entry.known_pids.len().max(1),
+                    root_pid: Some(entry.root_pid),
+                    proxy_state: ProxyState::Proxied,
+                    active_proxy_addr,
+                },
+            );
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn register_attached(&mut self, app_id: String, pid: u32) {
+        self.register_attached_with_meta(
+            app_id,
+            pid,
+            String::new(),
+            String::new(),
+            String::new(),
+        );
     }
 
     #[allow(dead_code)]
     pub fn is_pid_tracked(&self, pid: u32) -> bool {
         self.tracked
             .values()
-            .any(|entry| entry.root_pid == pid || entry.known_pids.contains(&pid))
+            .any(|entry| entry.root_pid == pid || entry.known_pids.contains_key(&pid))
     }
 
     #[allow(dead_code)]
@@ -466,7 +611,7 @@ impl ProcessMonitor {
         self.tracked
             .iter()
             .map(|(app_id, entry)| {
-                let mut pids: Vec<u32> = entry.known_pids.iter().copied().collect();
+                let mut pids: Vec<u32> = entry.known_pids.keys().copied().collect();
                 if !pids.contains(&entry.root_pid) {
                     pids.push(entry.root_pid);
                 }
@@ -488,13 +633,16 @@ impl ProcessMonitor {
         }
     }
 
-    pub fn poll_statuses(&mut self) -> HashMap<String, ProcessStatus> {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn poll_windows_statuses(&mut self, apps: Option<&[AppEntry]>) -> HashMap<String, ProcessStatus> {
         if self.tracked.is_empty() {
             self.last_statuses.clear();
             return HashMap::new();
         }
 
-        self.system.refresh_processes(ProcessesToUpdate::All, true);
+        let refresh_kind = ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet);
+        self.system
+            .refresh_processes_specifics(ProcessesToUpdate::All, true, refresh_kind);
         let procs = self.system.processes();
 
         let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -510,17 +658,35 @@ impl ProcessMonitor {
             }
         }
 
+        let app_exe_by_id: HashMap<&str, String> = apps
+            .map(|list| {
+                list.iter()
+                    .map(|a| (a.id.as_str(), normalize_windows_exe_key(&a.exe_path)))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let mut result = HashMap::new();
         let mut finished_ids = Vec::new();
 
         for (app_id, entry) in self.tracked.iter_mut() {
-            let mut alive = HashSet::new();
+            let mut alive: HashMap<u32, u64> = HashMap::new();
             let mut queue = VecDeque::new();
 
-            for &pid in &entry.known_pids {
+            for (&pid, &recorded_start) in &entry.known_pids {
                 if let Some(p) = procs.get(&Pid::from_u32(pid)) {
-                    if is_process_alive(p) && alive.insert(pid) {
-                        queue.push_back(pid);
+                    let actual_start = p.start_time();
+                    if is_process_alive(p)
+                        && pid_start_time_matches(recorded_start, actual_start)
+                    {
+                        let stored_start = if actual_start != 0 {
+                            actual_start
+                        } else {
+                            recorded_start
+                        };
+                        if alive.insert(pid, stored_start).is_none() {
+                            queue.push_back(pid);
+                        }
                     }
                 }
             }
@@ -529,7 +695,14 @@ impl ProcessMonitor {
                 if let Some(kids) = children_map.get(&curr) {
                     for &kid in kids {
                         if let Some(p) = procs.get(&Pid::from_u32(kid)) {
-                            if is_process_alive(p) && alive.insert(kid) {
+                            if !is_process_alive(p) {
+                                continue;
+                            }
+                            let name_lower = p.name().to_string_lossy().to_ascii_lowercase();
+                            if is_windows_plumbing_exe(&name_lower) {
+                                continue;
+                            }
+                            if alive.insert(kid, p.start_time()).is_none() {
                                 queue.push_back(kid);
                             }
                         }
@@ -537,29 +710,68 @@ impl ProcessMonitor {
                 }
             }
 
+            let target_exe_key = app_exe_by_id
+                .get(app_id.as_str())
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| normalize_windows_exe_key(&entry.exe_path));
+
+            let verified_root_alive = alive.contains_key(&entry.root_pid);
+            let matching_main_pid = if target_exe_key.is_empty() {
+                None
+            } else {
+                alive
+                    .keys()
+                    .copied()
+                    .filter(|&pid| {
+                        procs
+                            .get(&Pid::from_u32(pid))
+                            .and_then(|p| p.exe())
+                            .is_some_and(|e| {
+                                normalize_windows_exe_key(&e.to_string_lossy()) == target_exe_key
+                            })
+                    })
+                    .min()
+            };
+            let main_exe_alive = matching_main_pid.is_some();
+
+            if !is_windows_app_alive(
+                &target_exe_key,
+                verified_root_alive,
+                main_exe_alive,
+                !alive.is_empty(),
+            ) {
+                entry.known_pids.clear();
+                finished_ids.push(app_id.clone());
+                result.insert(app_id.clone(), ProcessStatus::default());
+                continue;
+            }
+
+            if !verified_root_alive {
+                if let Some(new_root) = matching_main_pid {
+                    entry.root_pid = new_root;
+                    entry.root_start_time = alive.get(&new_root).copied().unwrap_or(0);
+                }
+            }
+
             entry.known_pids = alive;
             let count = entry.known_pids.len();
 
-            if count == 0 {
-                finished_ids.push(app_id.clone());
-                result.insert(app_id.clone(), ProcessStatus::default());
+            let active_proxy_addr = if entry.proxy_addr.is_empty() {
+                None
             } else {
-                let active_proxy_addr = if entry.proxy_addr.is_empty() {
-                    None
-                } else {
-                    Some(entry.proxy_addr.clone())
-                };
-                result.insert(
-                    app_id.clone(),
-                    ProcessStatus {
-                        running: true,
-                        process_count: count,
-                        root_pid: Some(entry.root_pid),
-                        proxy_state: ProxyState::Proxied,
-                        active_proxy_addr,
-                    },
-                );
-            }
+                Some(entry.proxy_addr.clone())
+            };
+            result.insert(
+                app_id.clone(),
+                ProcessStatus {
+                    running: true,
+                    process_count: count,
+                    root_pid: Some(entry.root_pid),
+                    proxy_state: ProxyState::Proxied,
+                    active_proxy_addr,
+                },
+            );
         }
 
         let mut persisted_dirty = false;
@@ -577,6 +789,114 @@ impl ProcessMonitor {
         result
     }
 
+    pub fn poll_statuses(&mut self) -> HashMap<String, ProcessStatus> {
+        #[cfg(windows)]
+        {
+            return self.poll_windows_statuses(None);
+        }
+
+        #[cfg(not(windows))]
+        {
+            if self.tracked.is_empty() {
+                self.last_statuses.clear();
+                return HashMap::new();
+            }
+
+            self.system.refresh_processes(ProcessesToUpdate::All, true);
+            let procs = self.system.processes();
+
+            let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+            for (pid, proc_info) in procs {
+                if !is_process_alive(proc_info) {
+                    continue;
+                }
+                if let Some(parent) = proc_info.parent() {
+                    children_map
+                        .entry(parent.as_u32())
+                        .or_default()
+                        .push(pid.as_u32());
+                }
+            }
+
+            let mut result = HashMap::new();
+            let mut finished_ids = Vec::new();
+
+            for (app_id, entry) in self.tracked.iter_mut() {
+                let mut alive = HashMap::new();
+                let mut queue = VecDeque::new();
+
+                for (&pid, &recorded_start) in &entry.known_pids {
+                    if let Some(p) = procs.get(&Pid::from_u32(pid)) {
+                        let actual_start = p.start_time();
+                        if is_process_alive(p)
+                            && pid_start_time_matches(recorded_start, actual_start)
+                        {
+                            let stored_start = if actual_start != 0 {
+                                actual_start
+                            } else {
+                                recorded_start
+                            };
+                            if alive.insert(pid, stored_start).is_none() {
+                                queue.push_back(pid);
+                            }
+                        }
+                    }
+                }
+
+                while let Some(curr) = queue.pop_front() {
+                    if let Some(kids) = children_map.get(&curr) {
+                        for &kid in kids {
+                            if let Some(p) = procs.get(&Pid::from_u32(kid)) {
+                                if is_process_alive(p) && alive.insert(kid, p.start_time()).is_none()
+                                {
+                                    queue.push_back(kid);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                entry.known_pids = alive;
+                let count = entry.known_pids.len();
+
+                if count == 0 {
+                    finished_ids.push(app_id.clone());
+                    result.insert(app_id.clone(), ProcessStatus::default());
+                } else {
+                    let active_proxy_addr = if entry.proxy_addr.is_empty() {
+                        None
+                    } else {
+                        Some(entry.proxy_addr.clone())
+                    };
+                    result.insert(
+                        app_id.clone(),
+                        ProcessStatus {
+                            running: true,
+                            process_count: count,
+                            root_pid: Some(entry.root_pid),
+                            proxy_state: ProxyState::Proxied,
+                            active_proxy_addr,
+                        },
+                    );
+                }
+            }
+
+            let mut persisted_dirty = false;
+            for id in finished_ids {
+                self.tracked.remove(&id);
+                if self.persisted_sessions.remove(&id).is_some() {
+                    persisted_dirty = true;
+                }
+            }
+            if persisted_dirty {
+                self.persist_sessions();
+            }
+
+            self.last_statuses = result.clone();
+            result
+        }
+    }
+
     pub fn poll_statuses_for_apps(
         &mut self,
         apps: &[AppEntry],
@@ -584,7 +904,7 @@ impl ProcessMonitor {
     ) -> HashMap<String, ProcessStatus> {
         #[cfg(windows)]
         {
-            let mut statuses = self.poll_statuses();
+            let mut statuses = self.poll_windows_statuses(Some(apps));
             let trimmed_proxy = current_proxy_addr.trim().to_string();
             for app in apps {
                 if let Some(st) = statuses.get_mut(&app.id) {
@@ -621,9 +941,9 @@ impl ProcessMonitor {
                 let mut seed_records: Vec<(u32, u64)> = Vec::new();
                 if let Some(tracked) = self.tracked.get(&app.id) {
                     seed_records.push((tracked.root_pid, tracked.root_start_time));
-                    for &pid in &tracked.known_pids {
+                    for (&pid, &st) in &tracked.known_pids {
                         if pid != tracked.root_pid {
-                            seed_records.push((pid, 0));
+                            seed_records.push((pid, st));
                         }
                     }
                 }
@@ -759,12 +1079,23 @@ impl ProcessMonitor {
                             .unwrap_or_else(|| "macos-adopted".to_string());
 
                         self.external_unproxied.remove(&app.id);
+                        let known_pids_map: HashMap<u32, u64> = all_pids
+                            .iter()
+                            .map(|&pid| {
+                                let st = procs
+                                    .get(&Pid::from_u32(pid))
+                                    .map(|p| p.start_time())
+                                    .unwrap_or(0);
+                                (pid, st)
+                            })
+                            .collect();
                         self.tracked.insert(
                             app.id.clone(),
                             TrackedApp {
                                 root_pid,
                                 root_start_time,
-                                known_pids: all_pids.clone(),
+                                exe_path: app.exe_path.clone(),
+                                known_pids: known_pids_map,
                                 proxy_addr: addr.clone(),
                                 arch: arch.clone(),
                             },
@@ -873,7 +1204,7 @@ impl ProcessMonitor {
         let self_pid = std::process::id();
         let mut killed = 0usize;
 
-        for pid in entry.known_pids {
+        for pid in entry.known_pids.into_keys() {
             if pid == self_pid {
                 continue;
             }
@@ -895,9 +1226,9 @@ impl ProcessMonitor {
         let mut seed_records: Vec<(u32, u64)> = Vec::new();
         if let Some(t) = self.tracked.get(app_id) {
             seed_records.push((t.root_pid, t.root_start_time));
-            for &p in &t.known_pids {
+            for (&p, &st) in &t.known_pids {
                 if p != t.root_pid {
-                    seed_records.push((p, 0));
+                    seed_records.push((p, st));
                 }
             }
         }
@@ -1226,5 +1557,42 @@ mod tests {
         assert_eq!(st6[&app.id].proxy_state, ProxyState::Stopped);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_plumbing_executables_are_excluded() {
+        assert!(is_windows_plumbing_exe("conhost.exe"));
+        assert!(is_windows_plumbing_exe("openconsole.exe"));
+        assert!(is_windows_plumbing_exe("werfault.exe"));
+        assert!(is_windows_plumbing_exe("wermgr.exe"));
+        assert!(is_windows_plumbing_exe("dllhost.exe"));
+        assert!(is_windows_plumbing_exe("svchost.exe"));
+        assert!(is_windows_plumbing_exe("consent.exe"));
+        assert!(!is_windows_plumbing_exe("wave.exe"));
+        assert!(!is_windows_plumbing_exe("wavesrv.x64.exe"));
+        assert!(!is_windows_plumbing_exe("pwsh.exe"));
+        assert!(!is_windows_plumbing_exe("bash.exe"));
+    }
+
+    #[test]
+    fn pid_start_time_verification_rejects_recycled_pids() {
+        assert!(pid_start_time_matches(1_700_000_100, 1_700_000_100));
+        assert!(pid_start_time_matches(1_700_000_100, 1_700_000_101));
+        assert!(!pid_start_time_matches(1_700_000_100, 1_700_000_250));
+        assert!(pid_start_time_matches(0, 1_700_000_100));
+        assert!(pid_start_time_matches(1_700_000_100, 0));
+    }
+
+    #[test]
+    fn windows_app_liveness_stops_when_main_exe_exits_despite_lingering_children() {
+        let wave_exe = r"c:\users\administrator\appdata\local\programs\waveterm\wave.exe";
+        assert!(is_windows_app_alive(wave_exe, true, true, true));
+        assert!(is_windows_app_alive(wave_exe, false, true, true));
+        // Wave.exe exited, only wavesrv.x64.exe / pwsh.exe remain alive -> Stopped
+        assert!(!is_windows_app_alive(wave_exe, false, false, true));
+        assert!(!is_windows_app_alive(wave_exe, false, false, false));
+        // Fallback when exe path is unavailable
+        assert!(is_windows_app_alive("", false, false, true));
+        assert!(!is_windows_app_alive("", false, false, false));
     }
 }

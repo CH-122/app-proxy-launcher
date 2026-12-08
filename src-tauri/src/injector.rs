@@ -23,7 +23,7 @@ use tauri::Manager;
 #[cfg(windows)]
 use windows::core::{PCWSTR, PWSTR};
 #[cfg(windows)]
-use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0};
 #[cfg(windows)]
 use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 #[cfg(windows)]
@@ -686,10 +686,15 @@ pub fn attach_x64_pid(pid: u32, dll_path: &str) -> Result<(), String> {
             }
         };
 
-        WaitForSingleObject(remote_thread, 5_000);
+        let wait_res = WaitForSingleObject(remote_thread, 5_000);
         let _ = CloseHandle(remote_thread);
         let _ = VirtualFreeEx(h_process, remote_mem, 0, MEM_RELEASE);
         let _ = CloseHandle(h_process);
+        if wait_res != WAIT_OBJECT_0 {
+            return Err(format!(
+                "CreateRemoteThread 等待超时或失败 (wait={wait_res:?})"
+            ));
+        }
         Ok(())
     }
 }
