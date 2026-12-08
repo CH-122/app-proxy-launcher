@@ -124,6 +124,19 @@ jobs:
 
             > **运行提示**：需 Windows 10 / 11（系统通常已内置 WebView2 Runtime）；若首次运行遇到 Windows SmartScreen 拦截提示，点击「更多信息」→「仍要运行」即可。
 
+            ---
+
+            ## 安装包说明（macOS Universal）
+
+            - **`*_universal.dmg`（推荐）**：双架构通用镜像（同时支持 Apple Silicon M1–M4 与 Intel Mac），打开后将 `AppProxy Launcher.app` 拖入 `Applications` 文件夹即可。
+            - **`*_universal.app.zip`**：便携压缩包，解压后包含 `AppProxy Launcher.app` 与首次打开说明文档。
+            - **`SHA256SUMS-macos.txt`**：macOS 发布包的 SHA-256 校验值。
+
+            > **首次打开提示（必看）**：由于安装包尚未进行 Apple 开发者公证，**每次新安装或更新版本后**首次打开时，系统可能会提示「已损坏，无法打开」或「无法验证开发者」。将 `AppProxy Launcher.app` 拖入「应用程序」后，打开终端执行一次以下命令即可（仅需执行一次，之后正常双击打开即可）：
+            > ```bash
+            > xattr -cr "/Applications/AppProxy Launcher.app"
+            > ```
+
   build-macos:
     name: Build macOS Release (Universal)
     runs-on: macos-latest
@@ -166,8 +179,24 @@ jobs:
           fi
 
           OUT_DIR="release-assets-macos"
-          rm -rf "$OUT_DIR"
-          mkdir -p "$OUT_DIR"
+          ZIP_STAGE="macos-zip-stage"
+          rm -rf "$OUT_DIR" "$ZIP_STAGE"
+          mkdir -p "$OUT_DIR" "$ZIP_STAGE"
+
+          GUIDE_FILE="$OUT_DIR/首次打开必看-macOS.txt"
+          printf '%s\n' \
+            'AppProxy Launcher (macOS) 安装与首次打开说明' \
+            '============================================' \
+            '' \
+            '1. 将 AppProxy Launcher.app 拖入「应用程序」(/Applications) 文件夹。' \
+            '2. 由于本包未经过 Apple 付费开发者公证，每次新安装或更新后首次打开时，' \
+            '   macOS 可能会拦截并提示“已损坏，无法打开”或“无法验证开发者”。' \
+            '3. 请打开「终端」(Terminal)，复制并执行以下命令解除隔离标记（仅需执行一次）：' \
+            '' \
+            'xattr -cr "/Applications/AppProxy Launcher.app"' \
+            '' \
+            '4. 之后即可正常双击或从 Spotlight 打开应用，无需每次重复执行。' \
+            > "$GUIDE_FILE"
 
           BUNDLE_DIR="src-tauri/target/universal-apple-darwin/release/bundle"
 
@@ -184,8 +213,10 @@ jobs:
             echo ".app bundle not found under $BUNDLE_DIR/macos" >&2
             exit 1
           fi
+          ditto "$APP_PATH" "$ZIP_STAGE/$(basename "$APP_PATH")"
+          cp -f "$GUIDE_FILE" "$ZIP_STAGE/首次打开必看-macOS.txt"
           APP_ZIP_NAME="AppProxy-Launcher_${TAG}_universal.app.zip"
-          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$OUT_DIR/$APP_ZIP_NAME"
+          ditto -c -k --sequesterRsrc "$ZIP_STAGE" "$OUT_DIR/$APP_ZIP_NAME"
 
           (
             cd "$OUT_DIR"

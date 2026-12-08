@@ -177,6 +177,16 @@ cargo test
 - **Spotlight 式全局快速启动框**：默认通过全局快捷键 `Alt+Space`（macOS 为 `Option+Space`，可在「全局设置与管理 → 1. 代理与网络」自定义）随时呼出搜索浮窗，支持模糊搜索已添加应用及本机应用，方向键选择后回车即可自动添加并带代理启动。
 - **顶部菜单栏（Menu Bar）快捷列表**：点击顶部状态栏图标即可直接从下拉菜单一键代理启动常用应用、重启接管未代理应用或显示主窗口。
 
+### 安装与首次打开提示（macOS）
+
+从 GitHub Releases 或 Actions Artifacts 下载的 macOS 安装包（`*_universal.dmg` / `*_universal.app.zip`）未经过 Apple 付费开发者账号公证，**每次新安装或更新版本后**首次打开时，系统可能会提示「已损坏，无法打开」或「无法验证开发者」。
+
+将 `AppProxy Launcher.app` 拖入「应用程序」文件夹后，在终端执行一次以下命令解除隔离标记即可（**只需执行一次，后续正常启动无需再执行**）：
+
+```bash
+xattr -cr "/Applications/AppProxy Launcher.app"
+```
+
 ### macOS 本地构建
 
 ```bash
