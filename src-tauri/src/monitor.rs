@@ -99,6 +99,57 @@ fn is_windows_app_alive(
     }
 }
 
+#[cfg(windows)]
+fn has_hook_dll_loaded(pid: u32) -> bool {
+    use std::mem::{size_of, zeroed};
+    use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W,
+        TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32,
+    };
+
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid)
+        else {
+            return false;
+        };
+        if snap == INVALID_HANDLE_VALUE {
+            return false;
+        }
+
+        let mut loaded = false;
+        let mut me: MODULEENTRY32W = zeroed();
+        me.dwSize = size_of::<MODULEENTRY32W>() as u32;
+
+        if Module32FirstW(snap, &mut me).is_ok() {
+            loop {
+                let len = me
+                    .szModule
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(me.szModule.len());
+                let mod_name = String::from_utf16_lossy(&me.szModule[..len]).to_ascii_lowercase();
+                if mod_name == "hook_x64.dll" || mod_name == "hook_x86.dll" {
+                    loaded = true;
+                    break;
+                }
+                if Module32NextW(snap, &mut me).is_err() {
+                    break;
+                }
+            }
+        }
+
+        let _ = CloseHandle(snap);
+        loaded
+    }
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+fn has_hook_dll_loaded(_pid: u32) -> bool {
+    false
+}
+
 pub struct ProcessMonitor {
     system: System,
     tracked: HashMap<String, TrackedApp>,
@@ -635,26 +686,127 @@ impl ProcessMonitor {
 
     #[cfg_attr(not(windows), allow(dead_code))]
     fn poll_windows_statuses(&mut self, apps: Option<&[AppEntry]>) -> HashMap<String, ProcessStatus> {
-        if self.tracked.is_empty() {
+        if self.tracked.is_empty() && apps.is_none_or(|a| a.is_empty()) {
             self.last_statuses.clear();
             return HashMap::new();
         }
 
+        let self_pid = std::process::id();
         let refresh_kind = ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet);
         self.system
             .refresh_processes_specifics(ProcessesToUpdate::All, true, refresh_kind);
         let procs = self.system.processes();
 
         let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut exe_to_pids: HashMap<String, Vec<u32>> = HashMap::new();
         for (pid, proc_info) in procs {
-            if !is_process_alive(proc_info) {
+            let pid_u32 = pid.as_u32();
+            if pid_u32 == self_pid || !is_process_alive(proc_info) {
                 continue;
             }
             if let Some(parent) = proc_info.parent() {
                 children_map
                     .entry(parent.as_u32())
                     .or_default()
-                    .push(pid.as_u32());
+                    .push(pid_u32);
+            }
+            if apps.is_some() {
+                if let Some(exe) = proc_info.exe() {
+                    let key = normalize_windows_exe_key(&exe.to_string_lossy());
+                    if !key.is_empty() {
+                        exe_to_pids.entry(key).or_default().push(pid_u32);
+                    }
+                }
+            }
+        }
+
+        if let Some(app_list) = apps {
+            for app in app_list {
+                if self.tracked.contains_key(&app.id) {
+                    continue;
+                }
+                let target_key = normalize_windows_exe_key(&app.exe_path);
+                if target_key.is_empty() {
+                    continue;
+                }
+                let Some(matching_pids) = exe_to_pids.get(&target_key) else {
+                    continue;
+                };
+                let mut any_hooked = matching_pids.iter().any(|&pid| has_hook_dll_loaded(pid));
+                if !any_hooked {
+                    let mut visited: HashSet<u32> = matching_pids.iter().copied().collect();
+                    let mut queue: VecDeque<u32> = matching_pids.iter().copied().collect();
+                    while let Some(curr) = queue.pop_front() {
+                        if let Some(kids) = children_map.get(&curr) {
+                            for &kid in kids {
+                                if !visited.insert(kid) {
+                                    continue;
+                                }
+                                if let Some(p) = procs.get(&Pid::from_u32(kid)) {
+                                    if !is_process_alive(p) {
+                                        continue;
+                                    }
+                                    let name_lower =
+                                        p.name().to_string_lossy().to_ascii_lowercase();
+                                    if is_windows_plumbing_exe(&name_lower) {
+                                        continue;
+                                    }
+                                    if has_hook_dll_loaded(kid) {
+                                        any_hooked = true;
+                                        break;
+                                    }
+                                    queue.push_back(kid);
+                                }
+                            }
+                        }
+                        if any_hooked {
+                            break;
+                        }
+                    }
+                }
+                if !any_hooked {
+                    continue;
+                }
+
+                let mut sorted_pids = matching_pids.clone();
+                sorted_pids.sort_unstable();
+                let matching_set: HashSet<u32> = sorted_pids.iter().copied().collect();
+                let root_pid = sorted_pids
+                    .iter()
+                    .copied()
+                    .find(|&pid| {
+                        procs
+                            .get(&Pid::from_u32(pid))
+                            .and_then(|p| p.parent())
+                            .map(|pp| !matching_set.contains(&pp.as_u32()))
+                            .unwrap_or(true)
+                    })
+                    .unwrap_or(sorted_pids[0]);
+                let root_start_time = procs
+                    .get(&Pid::from_u32(root_pid))
+                    .map(|p| p.start_time())
+                    .unwrap_or(0);
+                let mut known_pids = HashMap::new();
+                for &pid in &sorted_pids {
+                    let st = procs
+                        .get(&Pid::from_u32(pid))
+                        .map(|p| p.start_time())
+                        .unwrap_or(0);
+                    known_pids.insert(pid, st);
+                }
+
+                self.external_unproxied.remove(&app.id);
+                self.tracked.insert(
+                    app.id.clone(),
+                    TrackedApp {
+                        root_pid,
+                        root_start_time,
+                        exe_path: strip_verbatim_prefix(&app.exe_path),
+                        known_pids,
+                        proxy_addr: String::new(),
+                        arch: "attached".to_string(),
+                    },
+                );
             }
         }
 

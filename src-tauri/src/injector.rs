@@ -194,6 +194,61 @@ pub fn resolve_resource_file(app_handle: &AppHandle, filename: &str) -> Result<P
 }
 
 #[cfg(windows)]
+fn stage_hook_dll(src: &Path, filename: &str) -> PathBuf {
+    static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let Ok(meta) = std::fs::metadata(src) else {
+        return src.to_path_buf();
+    };
+    let expected_len = meta.len();
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let tag = if expected_len > 0 || mtime_secs > 0 {
+        format!("{expected_len}_{mtime_secs}")
+    } else {
+        "default".to_string()
+    };
+
+    let target_dir = env::temp_dir().join("appproxy_launcher_hooks").join(tag);
+    let target = target_dir.join(filename);
+
+    if std::fs::metadata(&target).is_ok_and(|m| m.len() == expected_len) {
+        return target;
+    }
+
+    if std::fs::create_dir_all(&target_dir).is_err() {
+        return src.to_path_buf();
+    }
+
+    let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = target_dir.join(format!("{filename}.{}.{seq}.tmp", std::process::id()));
+    if std::fs::copy(src, &tmp_path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return src.to_path_buf();
+    }
+
+    if std::fs::rename(&tmp_path, &target).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    if target.exists() {
+        target
+    } else {
+        src.to_path_buf()
+    }
+}
+
+#[cfg(windows)]
+pub fn resolve_hook_dll(app_handle: &AppHandle, filename: &str) -> Result<PathBuf, String> {
+    let src = resolve_resource_file(app_handle, filename)?;
+    Ok(stage_hook_dll(&src, filename))
+}
+
+#[cfg(windows)]
 fn to_wide_null(s: &str) -> Vec<u16> {
     let mut wide: Vec<u16> = OsStr::new(s).encode_wide().collect();
     wide.push(0);
@@ -253,7 +308,7 @@ pub fn launch_with_proxy(
 
     match arch {
         PeArch::X64 => {
-            let dll_path = resolve_resource_file(app_handle, "hook_x64.dll")?;
+            let dll_path = resolve_hook_dll(app_handle, "hook_x64.dll")?;
             let pid = launch_and_inject_x64(
                 &clean_exe_str,
                 args,
@@ -269,7 +324,7 @@ pub fn launch_with_proxy(
             })
         }
         PeArch::X86 => {
-            let dll_path = resolve_resource_file(app_handle, "hook_x86.dll")?;
+            let dll_path = resolve_hook_dll(app_handle, "hook_x86.dll")?;
             let helper_path = resolve_resource_file(app_handle, "inject_helper_x86.exe")?;
             let pid = launch_and_inject_x86(
                 &helper_path,
@@ -597,12 +652,12 @@ pub fn attach_existing_process(
     let arch = detect_pe_arch(&clean_exe)?;
     match arch {
         PeArch::X64 => {
-            let dll_path = resolve_resource_file(app_handle, "hook_x64.dll")?;
+            let dll_path = resolve_hook_dll(app_handle, "hook_x64.dll")?;
             attach_x64_pid(pid, &dll_path.to_string_lossy())?;
             Ok("x64".to_string())
         }
         PeArch::X86 => {
-            let dll_path = resolve_resource_file(app_handle, "hook_x86.dll")?;
+            let dll_path = resolve_hook_dll(app_handle, "hook_x86.dll")?;
             let helper_path = resolve_resource_file(app_handle, "inject_helper_x86.exe")?;
             attach_x86_pid(&helper_path, pid, &dll_path.to_string_lossy())?;
             Ok("x86".to_string())
@@ -791,6 +846,32 @@ mod win_tests {
         if x86.exists() {
             assert_eq!(detect_pe_arch(&x86).unwrap(), PeArch::X86);
         }
+    }
+
+    #[test]
+    fn stages_hook_dll_into_temp_dir_preserving_filename() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let src_dir = env::temp_dir().join(format!("appproxy_stage_src_{}_{nanos}", std::process::id()));
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let src_dll = src_dir.join("hook_x64.dll");
+        let payload = b"dummy-dll-bytes";
+        std::fs::write(&src_dll, payload).unwrap();
+
+        let staged = stage_hook_dll(&src_dll, "hook_x64.dll");
+        assert_ne!(staged, src_dll);
+        assert_eq!(
+            staged.file_name().and_then(|n| n.to_str()),
+            Some("hook_x64.dll")
+        );
+        assert_eq!(std::fs::read(&staged).unwrap(), payload);
+
+        if let Some(staged_dir) = staged.parent() {
+            let _ = std::fs::remove_dir_all(staged_dir);
+        }
+        let _ = std::fs::remove_dir_all(&src_dir);
     }
 
     fn spawn_mock_socks5_http_server(
