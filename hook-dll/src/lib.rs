@@ -1299,7 +1299,22 @@ fn extract_exe_basename_lower(app_name: Option<&str>, cmdline: &str) -> Option<S
                 None => rest,
             }
         } else {
-            trimmed.split_whitespace().next().unwrap_or("")
+            let lower = trimmed.to_ascii_lowercase();
+            let bytes = lower.as_bytes();
+            let mut search_start = 0usize;
+            let mut exe_end = None;
+            while let Some(rel) = lower[search_start..].find(".exe") {
+                let end = search_start + rel + 4;
+                if end == bytes.len() || bytes[end].is_ascii_whitespace() {
+                    exe_end = Some(end);
+                    break;
+                }
+                search_start = search_start + rel + 1;
+            }
+            match exe_end {
+                Some(end) => &trimmed[..end],
+                None => trimmed.split_whitespace().next().unwrap_or(""),
+            }
         }
     };
     let clean = raw.trim_matches('"').trim();
@@ -1743,6 +1758,10 @@ mod tests {
         assert!(!should_skip_child_process(
             None,
             r#""C:\Program Files\Git\bin\bash.exe" --login -i"#
+        ));
+        assert!(!should_skip_child_process(
+            None,
+            r"C:\Program Files\PowerShell\7\pwsh.exe -Command conhost.exe"
         ));
     }
 }
