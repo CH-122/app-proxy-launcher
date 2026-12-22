@@ -1,7 +1,7 @@
 #[cfg(windows)]
 mod win_impl {
     use crate::config::AppConfig;
-    use crate::injector::{attach_existing_process, strip_verbatim_prefix};
+    use crate::injector::{attach_existing_process, is_versioned_app_subdir, strip_verbatim_prefix};
     use crate::logger::LogStore;
     use crate::monitor::ProcessMonitor;
     use std::collections::{HashMap, HashSet, VecDeque};
@@ -34,6 +34,22 @@ mod win_impl {
             .to_string_lossy()
             .replace('/', "\\")
             .to_ascii_lowercase()
+    }
+
+    fn match_watched_app<'a>(
+        exe_key: &str,
+        watched_map: &'a HashMap<String, (String, String, String)>,
+    ) -> Option<&'a (String, String, String)> {
+        if let Some(hit) = watched_map.get(exe_key) {
+            return Some(hit);
+        }
+        let (dir, file) = exe_key.rsplit_once('\\')?;
+        let (parent_dir, subdir) = dir.rsplit_once('\\')?;
+        if !is_versioned_app_subdir(subdir) {
+            return None;
+        }
+        let parent_key = format!("{parent_dir}\\{file}");
+        watched_map.get(&parent_key)
     }
 
     fn wide_z_to_string(buf: &[u16]) -> String {
@@ -310,6 +326,7 @@ mod win_impl {
                     app_id: String,
                     app_name: String,
                     app_exe_path: String,
+                    proc_exe_path: String,
                 }
 
                 let mut candidates: Vec<RootCandidate> = Vec::new();
@@ -324,15 +341,21 @@ mod win_impl {
                         continue;
                     };
                     let exe_key = normalize_path_key(&full_path);
-                    let Some((app_id, app_name, app_exe_path)) = watched_map.get(&exe_key) else {
+                    let Some((app_id, app_name, app_exe_path)) =
+                        match_watched_app(&exe_key, &watched_map)
+                    else {
                         continue;
                     };
+                    let proc_exe_path = strip_verbatim_prefix(&full_path)
+                        .to_string_lossy()
+                        .into_owned();
                     candidates.push(RootCandidate {
                         pid: entry.pid,
                         parent_pid: entry.parent_pid,
                         app_id: app_id.clone(),
                         app_name: app_name.clone(),
                         app_exe_path: app_exe_path.clone(),
+                        proc_exe_path,
                     });
                 }
 
@@ -352,7 +375,10 @@ mod win_impl {
                             handled_pids.insert(cand.pid);
                             continue;
                         }
-                        if cand.parent_pid != 0 && mon.is_pid_tracked(cand.parent_pid) {
+                        if cand.parent_pid != 0
+                            && snap.contains_key(&cand.parent_pid)
+                            && mon.is_pid_tracked(cand.parent_pid)
+                        {
                             // Let Phase 2 check whether this child actually has the hook DLL loaded.
                             continue;
                         }
@@ -411,7 +437,7 @@ mod win_impl {
 
                     handled_pids.insert(cand.pid);
 
-                    match attach_existing_process(&app_handle, cand.pid, &cand.app_exe_path) {
+                    match attach_existing_process(&app_handle, cand.pid, &cand.proc_exe_path) {
                         Ok(arch) => {
                             if matches!(check_hook_dll_loaded(cand.pid), ModuleCheck::NotLoaded) {
                                 logs.push(
@@ -627,7 +653,8 @@ mod win_impl {
 
     #[cfg(test)]
     mod tests {
-        use super::{should_skip_cmdline, should_skip_exe_name};
+        use super::{match_watched_app, should_skip_cmdline, should_skip_exe_name};
+        use std::collections::HashMap;
 
         #[test]
         fn skips_only_non_network_chromium_helpers() {
@@ -664,6 +691,49 @@ mod win_impl {
             assert!(should_skip_exe_name("werfault.exe"));
             assert!(!should_skip_exe_name("language_server_windows_x64.exe"));
             assert!(!should_skip_exe_name("antigravity.exe"));
+        }
+
+        #[test]
+        fn matches_watched_app_in_versioned_subdirs() {
+            let mut watched = HashMap::new();
+            watched.insert(
+                r"c:\users\admin\appdata\local\google\gemini\gemini.exe".to_string(),
+                (
+                    "gemini-id".to_string(),
+                    "Gemini".to_string(),
+                    r"C:\Users\admin\AppData\Local\google\Gemini\Gemini.exe".to_string(),
+                ),
+            );
+
+            assert_eq!(
+                match_watched_app(
+                    r"c:\users\admin\appdata\local\google\gemini\gemini.exe",
+                    &watched
+                )
+                .map(|v| v.0.as_str()),
+                Some("gemini-id")
+            );
+            assert_eq!(
+                match_watched_app(
+                    r"c:\users\admin\appdata\local\google\gemini\app-1.29.2\gemini.exe",
+                    &watched
+                )
+                .map(|v| v.0.as_str()),
+                Some("gemini-id")
+            );
+            assert_eq!(
+                match_watched_app(
+                    r"c:\users\admin\appdata\local\google\gemini\current\gemini.exe",
+                    &watched
+                )
+                .map(|v| v.0.as_str()),
+                Some("gemini-id")
+            );
+            assert!(match_watched_app(
+                r"c:\users\admin\appdata\local\google\gemini\resources\gemini.exe",
+                &watched
+            )
+            .is_none());
         }
     }
 }

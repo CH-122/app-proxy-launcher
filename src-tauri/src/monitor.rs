@@ -1,5 +1,6 @@
 use crate::config::AppEntry;
 use crate::icon_and_lnk::{find_enclosing_app_bundle, strip_verbatim_prefix};
+use crate::injector::windows_exe_matches_target;
 use crate::sessions::{load_sessions, save_sessions_atomic, ActiveSession, SessionStoreData, TrackedPidRecord};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -729,9 +730,14 @@ impl ProcessMonitor {
                 if target_key.is_empty() {
                     continue;
                 }
-                let Some(matching_pids) = exe_to_pids.get(&target_key) else {
+                let matching_pids: Vec<u32> = exe_to_pids
+                    .iter()
+                    .filter(|(key, _)| windows_exe_matches_target(key, &target_key))
+                    .flat_map(|(_, pids)| pids.iter().copied())
+                    .collect();
+                if matching_pids.is_empty() {
                     continue;
-                };
+                }
                 let mut any_hooked = matching_pids.iter().any(|&pid| has_hook_dll_loaded(pid));
                 if !any_hooked {
                     let mut visited: HashSet<u32> = matching_pids.iter().copied().collect();
@@ -768,7 +774,7 @@ impl ProcessMonitor {
                     continue;
                 }
 
-                let mut sorted_pids = matching_pids.clone();
+                let mut sorted_pids = matching_pids;
                 sorted_pids.sort_unstable();
                 let matching_set: HashSet<u32> = sorted_pids.iter().copied().collect();
                 let root_pid = sorted_pids
@@ -869,7 +875,7 @@ impl ProcessMonitor {
                 .unwrap_or_else(|| normalize_windows_exe_key(&entry.exe_path));
 
             let verified_root_alive = alive.contains_key(&entry.root_pid);
-            let matching_main_pid = if target_exe_key.is_empty() {
+            let mut matching_main_pid = if target_exe_key.is_empty() {
                 None
             } else {
                 alive
@@ -880,11 +886,69 @@ impl ProcessMonitor {
                             .get(&Pid::from_u32(pid))
                             .and_then(|p| p.exe())
                             .is_some_and(|e| {
-                                normalize_windows_exe_key(&e.to_string_lossy()) == target_exe_key
+                                windows_exe_matches_target(
+                                    &normalize_windows_exe_key(&e.to_string_lossy()),
+                                    &target_exe_key,
+                                )
                             })
                     })
                     .min()
             };
+
+            if !verified_root_alive && matching_main_pid.is_none() && !target_exe_key.is_empty() {
+                for (exe_key, pids) in &exe_to_pids {
+                    if !windows_exe_matches_target(exe_key, &target_exe_key) {
+                        continue;
+                    }
+                    for &pid in pids {
+                        let Some(p) = procs.get(&Pid::from_u32(pid)) else {
+                            continue;
+                        };
+                        let is_child_of_root = p
+                            .parent()
+                            .is_some_and(|pp| pp.as_u32() == entry.root_pid);
+                        if (is_child_of_root || has_hook_dll_loaded(pid))
+                            && alive.insert(pid, p.start_time()).is_none()
+                        {
+                            queue.push_back(pid);
+                        }
+                    }
+                }
+                while let Some(curr) = queue.pop_front() {
+                    if let Some(kids) = children_map.get(&curr) {
+                        for &kid in kids {
+                            if let Some(p) = procs.get(&Pid::from_u32(kid)) {
+                                if !is_process_alive(p) {
+                                    continue;
+                                }
+                                let name_lower = p.name().to_string_lossy().to_ascii_lowercase();
+                                if is_windows_plumbing_exe(&name_lower) {
+                                    continue;
+                                }
+                                if alive.insert(kid, p.start_time()).is_none() {
+                                    queue.push_back(kid);
+                                }
+                            }
+                        }
+                    }
+                }
+                matching_main_pid = alive
+                    .keys()
+                    .copied()
+                    .filter(|&pid| {
+                        procs
+                            .get(&Pid::from_u32(pid))
+                            .and_then(|p| p.exe())
+                            .is_some_and(|e| {
+                                windows_exe_matches_target(
+                                    &normalize_windows_exe_key(&e.to_string_lossy()),
+                                    &target_exe_key,
+                                )
+                            })
+                    })
+                    .min();
+            }
+
             let main_exe_alive = matching_main_pid.is_some();
 
             if !is_windows_app_alive(
@@ -1746,5 +1810,22 @@ mod tests {
         // Fallback when exe path is unavailable
         assert!(is_windows_app_alive("", false, false, true));
         assert!(!is_windows_app_alive("", false, false, false));
+    }
+
+    #[test]
+    fn windows_versioned_main_exe_matching_handles_squirrel_layout() {
+        let target = r"c:\users\administrator\appdata\local\google\gemini\gemini.exe";
+        assert!(windows_exe_matches_target(
+            r"c:\users\administrator\appdata\local\google\gemini\app-1.29.2\gemini.exe",
+            target
+        ));
+        assert!(!windows_exe_matches_target(
+            r"c:\users\administrator\appdata\local\programs\waveterm\wavesrv.x64.exe",
+            target
+        ));
+        assert!(!windows_exe_matches_target(
+            r"c:\users\administrator\appdata\local\google\gemini\resources\gemini.exe",
+            target
+        ));
     }
 }

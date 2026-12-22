@@ -61,6 +61,94 @@ pub fn strip_verbatim_prefix(p: &Path) -> PathBuf {
     PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
 }
 
+pub(crate) fn is_versioned_app_subdir(dir_name: &str) -> bool {
+    let lower = dir_name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if lower == "current" {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("app-") {
+        return rest.as_bytes().first().is_some_and(u8::is_ascii_digit);
+    }
+    if let Some(rest) = lower.strip_prefix('v') {
+        return rest.as_bytes().first().is_some_and(u8::is_ascii_digit) && rest.contains('.');
+    }
+    lower.as_bytes().first().is_some_and(u8::is_ascii_digit) && lower.contains('.')
+}
+
+pub(crate) fn windows_exe_matches_target(candidate_key: &str, target_key: &str) -> bool {
+    if candidate_key.is_empty() || target_key.is_empty() {
+        return false;
+    }
+    if candidate_key == target_key {
+        return true;
+    }
+    let (Some((target_dir, target_file)), Some((cand_dir, cand_file))) =
+        (target_key.rsplit_once('\\'), candidate_key.rsplit_once('\\'))
+    else {
+        return false;
+    };
+    if cand_file != target_file {
+        return false;
+    }
+    let Some((cand_parent_dir, cand_subdir)) = cand_dir.rsplit_once('\\') else {
+        return false;
+    };
+    cand_parent_dir == target_dir && is_versioned_app_subdir(cand_subdir)
+}
+
+fn parse_version_tuple(dir_name: &str) -> Vec<u64> {
+    dir_name
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<u64>().ok())
+        .collect()
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn resolve_windows_launch_exe(exe_path: &Path) -> PathBuf {
+    let (Some(parent), Some(file_name)) = (exe_path.parent(), exe_path.file_name()) else {
+        return exe_path.to_path_buf();
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return exe_path.to_path_buf();
+    };
+
+    let mut best: Option<(Vec<u64>, String, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let subdir = entry.path();
+        if !subdir.is_dir() {
+            continue;
+        }
+        let Some(subdir_name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        if !is_versioned_app_subdir(&subdir_name) {
+            continue;
+        }
+        let candidate = subdir.join(file_name);
+        if !candidate.is_file() {
+            continue;
+        }
+        let key = (
+            parse_version_tuple(&subdir_name),
+            subdir_name.to_ascii_lowercase(),
+        );
+        let is_better = match &best {
+            None => true,
+            Some((best_ver, best_name, _)) => key.0 > *best_ver || (key.0 == *best_ver && key.1 > *best_name),
+        };
+        if is_better {
+            best = Some((key.0, key.1, candidate));
+        }
+    }
+
+    best.map(|(_, _, path)| path)
+        .unwrap_or_else(|| exe_path.to_path_buf())
+}
+
 /// Splits a shell-style argument string into individual arguments, supporting
 /// single quotes, double quotes, and backslash escapes outside single quotes.
 pub fn split_args(input: &str) -> Vec<String> {
@@ -293,10 +381,11 @@ pub fn launch_with_proxy(
         .parse::<SocketAddrV4>()
         .map_err(|_| format!("无效的代理地址格式 (应为 IPv4:端口): {proxy_addr}"))?;
 
-    let arch = detect_pe_arch(&clean_exe)?;
-    let clean_exe_str = clean_exe.to_string_lossy().into_owned();
+    let launch_exe = resolve_windows_launch_exe(&clean_exe);
+    let arch = detect_pe_arch(&launch_exe)?;
+    let launch_exe_str = launch_exe.to_string_lossy().into_owned();
     let clean_cwd = if working_dir.trim().is_empty() {
-        clean_exe
+        launch_exe
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default()
@@ -310,7 +399,7 @@ pub fn launch_with_proxy(
         PeArch::X64 => {
             let dll_path = resolve_hook_dll(app_handle, "hook_x64.dll")?;
             let pid = launch_and_inject_x64(
-                &clean_exe_str,
+                &launch_exe_str,
                 args,
                 &clean_cwd,
                 &dll_path.to_string_lossy(),
@@ -328,7 +417,7 @@ pub fn launch_with_proxy(
             let helper_path = resolve_resource_file(app_handle, "inject_helper_x86.exe")?;
             let pid = launch_and_inject_x86(
                 &helper_path,
-                &clean_exe_str,
+                &launch_exe_str,
                 args,
                 &clean_cwd,
                 &dll_path.to_string_lossy(),
@@ -825,6 +914,76 @@ mod tests {
         );
         assert_eq!(split_args("   "), Vec::<String>::new());
         assert_eq!(split_args(r#"--empty="""#), vec!["--empty="]);
+    }
+
+    #[test]
+    fn recognizes_versioned_app_subdirs() {
+        assert!(is_versioned_app_subdir("current"));
+        assert!(is_versioned_app_subdir("Current"));
+        assert!(is_versioned_app_subdir("app-1.29.2"));
+        assert!(is_versioned_app_subdir("app-1.9.0"));
+        assert!(is_versioned_app_subdir("v1.2.3"));
+        assert!(is_versioned_app_subdir("2.0.1"));
+        assert!(!is_versioned_app_subdir("resources"));
+        assert!(!is_versioned_app_subdir("locales"));
+        assert!(!is_versioned_app_subdir("bin"));
+        assert!(!is_versioned_app_subdir("Crashpad"));
+        assert!(!is_versioned_app_subdir("app-helper"));
+        assert!(!is_versioned_app_subdir("v1"));
+        assert!(!is_versioned_app_subdir("123"));
+        assert!(!is_versioned_app_subdir(""));
+    }
+
+    #[test]
+    fn matches_windows_exe_in_versioned_subdir() {
+        let target = r"c:\users\admin\appdata\local\google\gemini\gemini.exe";
+        assert!(windows_exe_matches_target(target, target));
+        assert!(windows_exe_matches_target(
+            r"c:\users\admin\appdata\local\google\gemini\app-1.29.2\gemini.exe",
+            target
+        ));
+        assert!(windows_exe_matches_target(
+            r"c:\users\admin\appdata\local\google\gemini\current\gemini.exe",
+            target
+        ));
+        assert!(!windows_exe_matches_target(
+            r"c:\users\admin\appdata\local\google\gemini\resources\gemini.exe",
+            target
+        ));
+        assert!(!windows_exe_matches_target(
+            r"c:\users\admin\appdata\local\google\gemini\app-1.29.2\other.exe",
+            target
+        ));
+        assert!(!windows_exe_matches_target(
+            r"c:\users\admin\appdata\local\google\gemini\a\app-1.29.2\gemini.exe",
+            target
+        ));
+        assert!(!windows_exe_matches_target("", target));
+    }
+
+    #[test]
+    fn resolves_highest_versioned_windows_launch_exe() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("appproxy_ver_resolve_{}_{nanos}", std::process::id()));
+        let stub = dir.join("Gemini.exe");
+        let old_dir = dir.join("app-1.9.0");
+        let new_dir = dir.join("app-1.29.2");
+        let res_dir = dir.join("resources");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
+        std::fs::create_dir_all(&res_dir).unwrap();
+        std::fs::write(&stub, b"stub").unwrap();
+        std::fs::write(old_dir.join("Gemini.exe"), b"old").unwrap();
+        std::fs::write(new_dir.join("Gemini.exe"), b"new").unwrap();
+        std::fs::write(res_dir.join("Gemini.exe"), b"res").unwrap();
+
+        let resolved = resolve_windows_launch_exe(&stub);
+        assert_eq!(resolved, new_dir.join("Gemini.exe"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
