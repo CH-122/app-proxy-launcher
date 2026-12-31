@@ -1329,6 +1329,55 @@ fn extract_exe_basename_lower(app_name: Option<&str>, cmdline: &str) -> Option<S
     }
 }
 
+static CURRENT_EXE_NAME_LOWER: Lazy<Option<String>> = Lazy::new(|| {
+    let mut buf = vec![0u16; 4096];
+    let len = unsafe { GetModuleFileNameW(null_mut(), buf.as_mut_ptr(), buf.len() as u32) };
+    if len == 0 || (len as usize) >= buf.len() {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    let base = full.rsplit(['\\', '/']).next().unwrap_or(&full).trim();
+    if base.is_empty() {
+        None
+    } else {
+        Some(base.to_ascii_lowercase())
+    }
+});
+
+fn is_detached_external_exe(exe_name_lower: &str) -> bool {
+    matches!(
+        exe_name_lower,
+        "msedge.exe"
+            | "edge.exe"
+            | "chrome.exe"
+            | "chromium.exe"
+            | "firefox.exe"
+            | "brave.exe"
+            | "opera.exe"
+            | "vivaldi.exe"
+            | "arc.exe"
+            | "iexplore.exe"
+            | "qqbrowser.exe"
+            | "360chrome.exe"
+            | "360chromex.exe"
+            | "360se.exe"
+            | "sogouexplorer.exe"
+            | "2345explorer.exe"
+            | "ucbrowser.exe"
+            | "liebao.exe"
+            | "maxthon.exe"
+            | "yandex.exe"
+            | "whale.exe"
+            | "waterfox.exe"
+            | "librewolf.exe"
+            | "floorp.exe"
+            | "zen.exe"
+            | "thorium.exe"
+            | "centbrowser.exe"
+            | "explorer.exe"
+    )
+}
+
 fn should_skip_child_exe_name(exe_name_lower: &str) -> bool {
     matches!(
         exe_name_lower,
@@ -1343,13 +1392,22 @@ fn should_skip_child_exe_name(exe_name_lower: &str) -> bool {
 }
 
 /// Skips non-network Chromium/Electron sandboxed helper processes (GPU, renderer,
-/// crashpad, audio, storage) and Windows OS plumbing executables (e.g. conhost,
-/// openconsole) whose strict mitigation/sandbox initialization can fail or hang
-/// if injected via `CreateRemoteThread`, while still injecting `NetworkService`,
-/// `wavesrv`, terminal shells (`pwsh`, `bash`), and normal child processes.
-fn should_skip_child_process(app_name: Option<&str>, cmdline: &str) -> bool {
+/// crashpad, audio, storage), Windows OS plumbing executables (e.g. conhost,
+/// openconsole), and standalone external browsers / File Explorer when launched
+/// from a different parent app, while still injecting same-app browser helpers
+/// (e.g. `NetworkService` when the user explicitly proxies that browser),
+/// embedded WebView2, `wavesrv`, terminal shells (`pwsh`, `bash`), and normal
+/// child processes.
+fn should_skip_child_process_for_parent(
+    parent_exe_lower: Option<&str>,
+    app_name: Option<&str>,
+    cmdline: &str,
+) -> bool {
     if let Some(exe_name) = extract_exe_basename_lower(app_name, cmdline) {
         if should_skip_child_exe_name(&exe_name) {
+            return true;
+        }
+        if is_detached_external_exe(&exe_name) && parent_exe_lower != Some(exe_name.as_str()) {
             return true;
         }
     }
@@ -1370,6 +1428,10 @@ fn should_skip_child_process(app_name: Option<&str>, cmdline: &str) -> bool {
         "--utility-sub-type=patch.",
     ];
     SKIP_FLAGS.iter().any(|flag| lower.contains(flag))
+}
+
+fn should_skip_child_process(app_name: Option<&str>, cmdline: &str) -> bool {
+    should_skip_child_process_for_parent(CURRENT_EXE_NAME_LOWER.as_deref(), app_name, cmdline)
 }
 
 unsafe fn handle_child_process(
@@ -1699,7 +1761,7 @@ pub unsafe extern "system" fn DllMain(
 
 #[cfg(test)]
 mod tests {
-    use super::should_skip_child_process;
+    use super::{should_skip_child_process, should_skip_child_process_for_parent};
 
     #[test]
     fn skips_chromium_sandbox_ui_helpers_but_keeps_network_service() {
@@ -1762,6 +1824,47 @@ mod tests {
         assert!(!should_skip_child_process(
             None,
             r"C:\Program Files\PowerShell\7\pwsh.exe -Command conhost.exe"
+        ));
+    }
+
+    #[test]
+    fn skips_detached_external_browsers_and_explorer_from_other_parents() {
+        assert!(should_skip_child_process_for_parent(
+            Some("antigravity.exe"),
+            Some(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+            r#""C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --single-argument http://172.16.5.54/"#
+        ));
+        assert!(should_skip_child_process_for_parent(
+            Some("antigravity.exe"),
+            None,
+            r#""C:\Program Files\Google\Chrome\Application\chrome.exe" https://example.com"#
+        ));
+        assert!(should_skip_child_process_for_parent(
+            Some("pwsh.exe"),
+            None,
+            r#""C:\Program Files\Mozilla Firefox\firefox.exe" https://example.com"#
+        ));
+        assert!(should_skip_child_process_for_parent(
+            Some("antigravity.exe"),
+            Some(r"C:\Windows\explorer.exe"),
+            r#"C:\Windows\explorer.exe /select,"C:\temp\a.txt""#
+        ));
+        // When Edge itself is explicitly proxied, keep NetworkService and skip renderer helpers
+        assert!(!should_skip_child_process_for_parent(
+            Some("msedge.exe"),
+            Some(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+            r#""C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --type=utility --utility-sub-type=network.mojom.NetworkService"#
+        ));
+        assert!(should_skip_child_process_for_parent(
+            Some("msedge.exe"),
+            Some(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+            r#""C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --type=renderer"#
+        ));
+        // Embedded WebView2 belongs to the host app and should still be injected
+        assert!(!should_skip_child_process_for_parent(
+            Some("antigravity.exe"),
+            Some(r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\msedgewebview2.exe"),
+            r#""C:\Program Files (x86)\Microsoft\EdgeWebView\Application\msedgewebview2.exe" --type=utility --utility-sub-type=network.mojom.NetworkService"#
         ));
     }
 }

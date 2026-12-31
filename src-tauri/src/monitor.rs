@@ -72,6 +72,56 @@ pub fn is_windows_plumbing_exe(name_lower: &str) -> bool {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_detached_external_exe(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "msedge.exe"
+            | "edge.exe"
+            | "chrome.exe"
+            | "chromium.exe"
+            | "firefox.exe"
+            | "brave.exe"
+            | "opera.exe"
+            | "vivaldi.exe"
+            | "arc.exe"
+            | "iexplore.exe"
+            | "qqbrowser.exe"
+            | "360chrome.exe"
+            | "360chromex.exe"
+            | "360se.exe"
+            | "sogouexplorer.exe"
+            | "2345explorer.exe"
+            | "ucbrowser.exe"
+            | "liebao.exe"
+            | "maxthon.exe"
+            | "yandex.exe"
+            | "whale.exe"
+            | "waterfox.exe"
+            | "librewolf.exe"
+            | "floorp.exe"
+            | "zen.exe"
+            | "thorium.exe"
+            | "centbrowser.exe"
+            | "explorer.exe"
+    )
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn should_skip_windows_descendant_exe(app_exe_key: &str, child_name_lower: &str) -> bool {
+    if is_windows_plumbing_exe(child_name_lower) {
+        return true;
+    }
+    if is_detached_external_exe(child_name_lower) {
+        let app_exe_name = app_exe_key
+            .rsplit(['\\', '/'])
+            .next()
+            .filter(|s| !s.is_empty());
+        return app_exe_name != Some(child_name_lower);
+    }
+    false
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
 fn normalize_windows_exe_key(path: &str) -> String {
     strip_verbatim_prefix(path)
         .replace('/', "\\")
@@ -754,7 +804,7 @@ impl ProcessMonitor {
                                     }
                                     let name_lower =
                                         p.name().to_string_lossy().to_ascii_lowercase();
-                                    if is_windows_plumbing_exe(&name_lower) {
+                                    if should_skip_windows_descendant_exe(&target_key, &name_lower) {
                                         continue;
                                     }
                                     if has_hook_dll_loaded(kid) {
@@ -849,6 +899,12 @@ impl ProcessMonitor {
                 }
             }
 
+            let target_exe_key = app_exe_by_id
+                .get(app_id.as_str())
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| normalize_windows_exe_key(&entry.exe_path));
+
             while let Some(curr) = queue.pop_front() {
                 if let Some(kids) = children_map.get(&curr) {
                     for &kid in kids {
@@ -857,7 +913,7 @@ impl ProcessMonitor {
                                 continue;
                             }
                             let name_lower = p.name().to_string_lossy().to_ascii_lowercase();
-                            if is_windows_plumbing_exe(&name_lower) {
+                            if should_skip_windows_descendant_exe(&target_exe_key, &name_lower) {
                                 continue;
                             }
                             if alive.insert(kid, p.start_time()).is_none() {
@@ -867,12 +923,6 @@ impl ProcessMonitor {
                     }
                 }
             }
-
-            let target_exe_key = app_exe_by_id
-                .get(app_id.as_str())
-                .filter(|s| !s.is_empty())
-                .cloned()
-                .unwrap_or_else(|| normalize_windows_exe_key(&entry.exe_path));
 
             let verified_root_alive = alive.contains_key(&entry.root_pid);
             let mut matching_main_pid = if target_exe_key.is_empty() {
@@ -922,7 +972,7 @@ impl ProcessMonitor {
                                     continue;
                                 }
                                 let name_lower = p.name().to_string_lossy().to_ascii_lowercase();
-                                if is_windows_plumbing_exe(&name_lower) {
+                                if should_skip_windows_descendant_exe(&target_exe_key, &name_lower) {
                                     continue;
                                 }
                                 if alive.insert(kid, p.start_time()).is_none() {
@@ -1788,6 +1838,20 @@ mod tests {
         assert!(!is_windows_plumbing_exe("wavesrv.x64.exe"));
         assert!(!is_windows_plumbing_exe("pwsh.exe"));
         assert!(!is_windows_plumbing_exe("bash.exe"));
+    }
+
+    #[test]
+    fn windows_detached_external_exes_are_excluded_unless_self() {
+        let antigravity = r"c:\users\administrator\appdata\local\programs\antigravity\antigravity.exe";
+        let edge = r"c:\program files (x86)\microsoft\edge\application\msedge.exe";
+        assert!(should_skip_windows_descendant_exe(antigravity, "msedge.exe"));
+        assert!(should_skip_windows_descendant_exe(antigravity, "chrome.exe"));
+        assert!(should_skip_windows_descendant_exe(antigravity, "explorer.exe"));
+        assert!(should_skip_windows_descendant_exe(antigravity, "conhost.exe"));
+        assert!(!should_skip_windows_descendant_exe(antigravity, "msedgewebview2.exe"));
+        assert!(!should_skip_windows_descendant_exe(antigravity, "language_server_windows_x64.exe"));
+        assert!(!should_skip_windows_descendant_exe(edge, "msedge.exe"));
+        assert!(should_skip_windows_descendant_exe(edge, "chrome.exe"));
     }
 
     #[test]

@@ -3,7 +3,7 @@ mod win_impl {
     use crate::config::AppConfig;
     use crate::injector::{attach_existing_process, is_versioned_app_subdir, strip_verbatim_prefix};
     use crate::logger::LogStore;
-    use crate::monitor::ProcessMonitor;
+    use crate::monitor::{is_detached_external_exe, ProcessMonitor};
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::mem::{size_of, zeroed};
     use std::path::{Path, PathBuf};
@@ -91,6 +91,17 @@ mod win_impl {
                 | "svchost.exe"
                 | "consent.exe"
         )
+    }
+
+    fn should_skip_descendant_exe(
+        app_exe_name_lower: Option<&str>,
+        child_exe_name_lower: &str,
+    ) -> bool {
+        if should_skip_exe_name(child_exe_name_lower) {
+            return true;
+        }
+        is_detached_external_exe(child_exe_name_lower)
+            && app_exe_name_lower != Some(child_exe_name_lower)
     }
 
     #[derive(Clone)]
@@ -244,12 +255,14 @@ mod win_impl {
                     watched_map,
                     watched_exe_names,
                     app_names_by_id,
+                    app_exe_names_by_id,
                     auto_proxy_ids,
                 ): (
                     bool,
                     String,
                     HashMap<String, (String, String, String)>,
                     HashSet<String>,
+                    HashMap<String, String>,
                     HashMap<String, String>,
                     HashSet<String>,
                 ) = {
@@ -263,17 +276,23 @@ mod win_impl {
                             HashMap::new(),
                             HashSet::new(),
                             HashMap::new(),
+                            HashMap::new(),
                             HashSet::new(),
                         )
                     } else {
                         let mut map = HashMap::new();
                         let mut exe_names = HashSet::new();
                         let mut names_by_id = HashMap::new();
+                        let mut exe_names_by_id = HashMap::new();
                         let mut auto_ids = HashSet::new();
                         for app in &cfg.apps {
                             names_by_id.insert(app.id.clone(), app.name.clone());
+                            let p = Path::new(&app.exe_path);
+                            if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                                exe_names_by_id
+                                    .insert(app.id.clone(), fname.to_ascii_lowercase());
+                            }
                             if app.auto_proxy {
-                                let p = Path::new(&app.exe_path);
                                 let key = normalize_path_key(p);
                                 if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
                                     exe_names.insert(fname.to_ascii_lowercase());
@@ -291,6 +310,7 @@ mod win_impl {
                             map,
                             exe_names,
                             names_by_id,
+                            exe_names_by_id,
                             auto_ids,
                         )
                     }
@@ -503,6 +523,7 @@ mod win_impl {
                         .get(&app_id)
                         .cloned()
                         .unwrap_or_else(|| app_id.clone());
+                    let app_exe_name = app_exe_names_by_id.get(&app_id).map(String::as_str);
 
                     let mut visited: HashSet<u32> = HashSet::new();
                     let mut queue: VecDeque<(u32, bool)> = VecDeque::new();
@@ -517,7 +538,21 @@ mod win_impl {
                     while let Some((curr, from_new_root)) = queue.pop_front() {
                         if let Some(kids) = children_map.get(&curr) {
                             for &kid in kids {
-                                if snap.contains_key(&kid) && visited.insert(kid) {
+                                let Some(kid_entry) = snap.get(&kid) else {
+                                    continue;
+                                };
+                                if should_skip_descendant_exe(
+                                    app_exe_name,
+                                    &kid_entry.exe_name_lower,
+                                ) {
+                                    // Keep detached external browsers out of global handled_pids
+                                    // so Phase 1 can still watch them if explicitly configured.
+                                    if should_skip_exe_name(&kid_entry.exe_name_lower) {
+                                        handled_pids.insert(kid);
+                                    }
+                                    continue;
+                                }
+                                if visited.insert(kid) {
                                     descendants.push((kid, from_new_root));
                                     queue.push_back((kid, from_new_root));
                                 }
@@ -653,7 +688,10 @@ mod win_impl {
 
     #[cfg(test)]
     mod tests {
-        use super::{match_watched_app, should_skip_cmdline, should_skip_exe_name};
+        use super::{
+            match_watched_app, should_skip_cmdline, should_skip_descendant_exe,
+            should_skip_exe_name,
+        };
         use std::collections::HashMap;
 
         #[test]
@@ -691,6 +729,21 @@ mod win_impl {
             assert!(should_skip_exe_name("werfault.exe"));
             assert!(!should_skip_exe_name("language_server_windows_x64.exe"));
             assert!(!should_skip_exe_name("antigravity.exe"));
+        }
+
+        #[test]
+        fn skips_detached_external_browsers_and_explorer_unless_same_app() {
+            assert!(should_skip_descendant_exe(Some("antigravity.exe"), "msedge.exe"));
+            assert!(should_skip_descendant_exe(Some("antigravity.exe"), "chrome.exe"));
+            assert!(should_skip_descendant_exe(Some("antigravity.exe"), "explorer.exe"));
+            assert!(should_skip_descendant_exe(Some("antigravity.exe"), "conhost.exe"));
+            assert!(!should_skip_descendant_exe(Some("antigravity.exe"), "msedgewebview2.exe"));
+            assert!(!should_skip_descendant_exe(
+                Some("antigravity.exe"),
+                "language_server_windows_x64.exe"
+            ));
+            assert!(!should_skip_descendant_exe(Some("msedge.exe"), "msedge.exe"));
+            assert!(should_skip_descendant_exe(Some("msedge.exe"), "chrome.exe"));
         }
 
         #[test]
